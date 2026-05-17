@@ -86,9 +86,6 @@ def add_ip_node_if_missing(graph: nx.DiGraph, ip: str) -> None:
         ports=set(),
         protocols=set(),
 
-        # Zeek weird.log behavior
-        weird_events=0,
-        weird_names=set(),
     )
 
 
@@ -164,6 +161,7 @@ def build_communication_graph() -> nx.DiGraph:
                 edge_data["protocols"].add(proto)
 
             service = event.get("service")
+           
             if service:
                 edge_data["services"].add(service)
 
@@ -228,15 +226,6 @@ def build_communication_graph() -> nx.DiGraph:
             if user_agent:
                 src_data["user_agents"].add(user_agent)
 
-        # --------------------------
-        # WEIRD LOG
-        # --------------------------
-        elif log_type == "weird":
-            src_data["weird_events"] += 1
-
-            weird_name = event.get("name")
-            if weird_name:
-                src_data["weird_names"].add(weird_name)
 
     return graph
 
@@ -288,7 +277,6 @@ def score_node(graph: nx.DiGraph, node: str) -> Dict[str, Any]:
     unique_ports = len(node_data["ports"])
     protocols_count = len(node_data["protocols"])
 
-    weird_events = node_data["weird_events"]
 
     score = 0
     reasons: List[str] = []
@@ -296,15 +284,15 @@ def score_node(graph: nx.DiGraph, node: str) -> Dict[str, Any]:
     # --------------------------
     # GRAPH RULES
     # --------------------------
-
+# this should be removed since at some pt all ips will do more than 20 connections
     if out_degree > 20:
         score += 3
         reasons.append(f"High out-degree: contacted {out_degree} unique destination IPs")
-
+#this should be done per edge
     if weighted_out_degree > 50:
         score += 3
         reasons.append(f"High weighted out-degree: {weighted_out_degree} outgoing events")
-
+#this should be done per edge or removed
     if in_degree > 20:
         score += 2
         reasons.append(f"High in-degree: contacted by {in_degree} unique source IPs")
@@ -312,11 +300,11 @@ def score_node(graph: nx.DiGraph, node: str) -> Dict[str, Any]:
     # --------------------------
     # PORT / PROTOCOL RULES
     # --------------------------
-
+#we can make window that is 5 min for broader protocols and this window rests in smaller intervals for ports
     if unique_ports > 10:
         score += 2
         reasons.append(f"Used many destination ports: {unique_ports}")
-
+#the scoring system should be better
     if protocols_count > 3:
         score += 1
         reasons.append(f"Used many protocols: {protocols_count}")
@@ -365,14 +353,8 @@ def score_node(graph: nx.DiGraph, node: str) -> Dict[str, Any]:
         score += 2
         reasons.append(f"Large amount of data received: {total_bytes_received} bytes")
 
-    # --------------------------
-    # ZEEK WEIRD RULES
-    # --------------------------
-
-    if weird_events > 5:
-        score += 3
-        reasons.append(f"Multiple Zeek weird events: {weird_events}")
-
+    
+#maybe remove rating and put threshold
     severity = severity_from_score(score)
 
     return {
@@ -403,7 +385,6 @@ def score_node(graph: nx.DiGraph, node: str) -> Dict[str, Any]:
             "unique_http_hosts": unique_http_hosts,
             "unique_user_agents": unique_user_agents,
 
-            "weird_events": weird_events,
 
             "total_bytes_sent": total_bytes_sent,
             "total_bytes_received": total_bytes_received,

@@ -22,12 +22,9 @@ POLL_INTERVAL_SECONDS = 1
 LOG_FILES = [
     "conn.log",
     "dns.log",
+    "ssl.log",
     "http.log",
-    "files.log",
-    "weird.log",
-    "notice.log",
-    "reporter.log",
-    "packet_filter.log",
+    "files.log"
 ]
 
 
