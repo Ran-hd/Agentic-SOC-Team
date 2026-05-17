@@ -239,6 +239,7 @@ def severity_from_score(score: int) -> str:
     Converts numeric anomaly score into severity label.
     """
 
+
     if score >= 10:
         return "high"
     elif score >= 6:
