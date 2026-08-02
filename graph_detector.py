@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 # CONFIGURATION
 # ==========================
 
-PROJECT_DIR = Path("/home/kali/Desktop/fyp")
+PROJECT_DIR = Path(__file__).resolve().parent
 
 INPUT_FILE = PROJECT_DIR / "zeek_events.jsonl"
 OUTPUT_FILE = PROJECT_DIR / "graph_findings.jsonl"

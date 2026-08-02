@@ -1,0 +1,7 @@
+{
+  "llm_provider": "openai_compatible",
+  "llm_base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+  "llm_api_key": "PUT_YOUR_API_KEY_HERE",
+  "llm_model": "gemini-3.1-flash-lite",
+  "temperature": 0.1
+}

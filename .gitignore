@@ -1,0 +1,19 @@
+# secrets / local config
+llm_config.json
+.env
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE/system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -9,10 +9,10 @@ from typing import Any, Dict, List, Optional
 # ==========================
 
 # Folder where the FYP Python code lives
-PROJECT_DIR = Path("/home/kali/Desktop/fyp")
+PROJECT_DIR = Path(__file__).resolve().parent
 
 # Folder where Zeek writes raw logs
-ZEEK_LOG_DIR = Path("/home/kali/Desktop/zeek_files")
+ZEEK_LOG_DIR = PROJECT_DIR / "zeek_files"
 
 # Output file created by the collector
 OUTPUT_FILE = PROJECT_DIR / "zeek_events.jsonl"
