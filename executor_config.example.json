@@ -1,0 +1,14 @@
+{
+  "dry_run": true,
+  "target_firewall": "opnsense",
+  "opnsense_base_url": "https://192.168.1.1",
+  "opnsense_api_key": "PUT_OPNSENSE_API_KEY_HERE",
+  "opnsense_api_secret": "PUT_OPNSENSE_API_SECRET_HERE",
+  "opnsense_verify_ssl": false,
+  "ip_block_alias": "AI_SOC_BLOCKLIST",
+  "quarantine_alias": "AI_SOC_QUARANTINE",
+  "domain_block_alias": "AI_SOC_DOMAIN_BLOCKLIST",
+  "max_decisions_to_process": 50,
+  "overwrite_output_file": true,
+  "api_call_delay_seconds": 0.2
+}
