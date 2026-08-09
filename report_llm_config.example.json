@@ -1,0 +1,17 @@
+{
+  "send_email": false,
+  "email_provider": "none",
+  "email_subject_prefix": "[AI SOC]",
+  "analyst_email": "analyst@example.com",
+
+  "gmail_email": "yourgmail@gmail.com",
+  "gmail_app_password": "PUT_GMAIL_APP_PASSWORD_HERE",
+
+  "from_email": "ai-soc@example.com",
+  "smtp_host": "smtp.example.com",
+  "smtp_port": 587,
+  "smtp_username": "your_smtp_username",
+  "smtp_password": "PUT_SMTP_PASSWORD_HERE",
+  "smtp_use_tls": true,
+  "smtp_use_ssl": false
+}

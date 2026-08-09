@@ -1,6 +1,7 @@
 # secrets / local config
 llm_config.json
 executor_config.json
+report_llm_config.json
 .env
 
 # Python cache
