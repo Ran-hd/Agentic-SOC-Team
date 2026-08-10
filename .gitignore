@@ -2,6 +2,8 @@
 llm_config.json
 executor_config.json
 report_llm_config.json
+manager_config.json
+manager_state.json
 .env
 
 # Python cache

@@ -1,0 +1,25 @@
+{
+  "mode": "live",
+  "analysis_interval_seconds": 300,
+  "run_first_analysis_immediately": true,
+  "max_live_iterations": 0,
+
+  "run_collector": true,
+  "collector_warmup_seconds": 10,
+  "stop_collector_when_manager_stops": true,
+
+  "run_detector": true,
+  "update_baseline": true,
+  "run_baseline_llm": true,
+  "run_knowledge_llm": true,
+  "run_decision_llm": true,
+  "run_response_executor": true,
+  "run_report_llm": true,
+
+  "skip_ai_when_no_new_alerts": true,
+  "stop_on_step_error": false,
+  "show_step_output": true,
+  "python_executable": "",
+
+  "detector_window_note": "For now graph_detector.py uses 5-minute non-overlapping windows: WINDOW_SIZE_SECONDS=300 and WINDOW_STEP_SECONDS=300. analysis_interval_seconds is only how often the manager wakes up."
+}

@@ -1,0 +1,14 @@
+#separator \x09
+#set_separator	,
+#empty_field	(empty)
+#unset_field	-
+#path	x509
+#open	2026-05-12-14-32-22
+#fields	ts	fingerprint	certificate.version	certificate.serial	certificate.subject	certificate.issuer	certificate.not_valid_before	certificate.not_valid_after	certificate.key_alg	certificate.sig_alg	certificate.key_type	certificate.key_length	certificate.exponent	certificate.curve	san.dns	san.uri	san.email	san.ip	basic_constraints.ca	basic_constraints.path_len	host_cert	client_cert
+#types	time	string	count	string	string	string	time	time	string	string	string	count	string	string	vector[string]	vector[string]	vector[string]	vector[addr]	bool	count	bool	bool
+1778610740.646678	8988a1cc919e30a5aaf3004dadc3d0b84de7f42919b1a62829f1fc323cd3db13	3	02AD38E529F0EA6B5B77FFE9183ED086	CN=*.portswigger.net	CN=Amazon RSA 2048 M03,O=Amazon,C=US	1750204800.000000	1784159999.000000	rsaEncryption	sha256WithRSAEncryption	rsa	2048	65537	-	*.portswigger.net	-	-	-	F	-	T	F
+1778610740.646678	bf8a69027bcc8d2d42a6e6d25bdd4873f6a34b8f90edf07e86c5d6916da0b933	3	0773124CD406D267C0991CDD299A9F38317985	CN=Amazon RSA 2048 M03,O=Amazon,C=US	CN=Amazon Root CA 1,O=Amazon,C=US	1661293564.000000	1913754364.000000	rsaEncryption	sha256WithRSAEncryption	rsa	2048	65537	-	-	-	-	-	T	0	F	F
+1778610740.646678	87dcd4dc74640a322cd205552506d1be64f12596258096544986b4850bc72706	3	067F944A2A27CDF3FAC2AE2B01F908EEB9C4C6	CN=Amazon Root CA 1,O=Amazon,C=US	CN=Starfield Services Root Certificate Authority - G2,O=Starfield Technologies\\, Inc.,L=Scottsdale,ST=Arizona,C=US	1432555200.000000	2145834000.000000	rsaEncryption	sha256WithRSAEncryption	rsa	2048	65537	-	-	-	-	-	T	-	F	F
+1778753673.641119	8988a1cc919e30a5aaf3004dadc3d0b84de7f42919b1a62829f1fc323cd3db13	3	02AD38E529F0EA6B5B77FFE9183ED086	CN=*.portswigger.net	CN=Amazon RSA 2048 M03,O=Amazon,C=US	1750204800.000000	1784159999.000000	rsaEncryption	sha256WithRSAEncryption	rsa	2048	65537	-	*.portswigger.net	-	-	-	F	-	T	F
+1778753673.641119	bf8a69027bcc8d2d42a6e6d25bdd4873f6a34b8f90edf07e86c5d6916da0b933	3	0773124CD406D267C0991CDD299A9F38317985	CN=Amazon RSA 2048 M03,O=Amazon,C=US	CN=Amazon Root CA 1,O=Amazon,C=US	1661293564.000000	1913754364.000000	rsaEncryption	sha256WithRSAEncryption	rsa	2048	65537	-	-	-	-	-	T	0	F	F
+1778753673.641119	87dcd4dc74640a322cd205552506d1be64f12596258096544986b4850bc72706	3	067F944A2A27CDF3FAC2AE2B01F908EEB9C4C6	CN=Amazon Root CA 1,O=Amazon,C=US	CN=Starfield Services Root Certificate Authority - G2,O=Starfield Technologies\\, Inc.,L=Scottsdale,ST=Arizona,C=US	1432555200.000000	2145834000.000000	rsaEncryption	sha256WithRSAEncryption	rsa	2048	65537	-	-	-	-	-	T	-	F	F

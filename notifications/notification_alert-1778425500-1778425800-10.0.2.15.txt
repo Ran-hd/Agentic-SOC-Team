@@ -3,5 +3,5 @@ Node/IP: 10.0.2.15
 Verdict: likely_benign
 Severity: low
 Confidence: high
-Action Taken: report_only (dry_run=True, no containment action executed)
-Recommended Next Step: No immediate action required; monitor for recurring patterns.
+Action Taken: report_only (dry_run=true, no containment action executed)
+Recommended Next Step: No immediate action required; monitor for persistent high-volume DNS activity.

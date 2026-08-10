@@ -162,9 +162,9 @@ def monitor_logs(read_existing_logs: bool = True) -> None:
             print(f"[+] Found {log_name}")
 
             if headers["fields"]:
-                print(f"    └── Headers loaded")
+                print(f"    -  Headers loaded")
             else:
-                print(f"    └── No headers yet")
+                print(f"    -  No headers yet")
 
     print()
 
