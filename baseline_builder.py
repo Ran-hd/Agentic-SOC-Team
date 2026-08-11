@@ -4,7 +4,9 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
+
+from soc_db import connect_db, init_db, json_dumps, json_loads, utc_now_iso
 
 
 # ==========================
@@ -13,8 +15,6 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
-ZEEK_EVENTS_FILE = PROJECT_DIR / "zeek_events.jsonl"
-GRAPH_FINDINGS_FILE = PROJECT_DIR / "graph_findings.jsonl"
 BASELINE_OUTPUT_FILE = PROJECT_DIR / "device_baselines.json"
 
 # A baseline should not be trusted immediately.
@@ -27,22 +27,6 @@ TOP_N_VALUES = 20
 # ==========================
 # BASIC HELPERS
 # ==========================
-
-def read_jsonl(file_path: Path) -> Iterable[Dict[str, Any]]:
-    if not file_path.exists():
-        print(f"[!] File not found: {file_path}")
-        return
-
-    with file_path.open("r", encoding="utf-8", errors="replace") as file:
-        for line_number, line in enumerate(file, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                print(f"[!] Skipped invalid JSON in {file_path.name} at line {line_number}")
-
 
 def safe_int(value: Any) -> int:
     if value is None:
@@ -139,54 +123,75 @@ def metric_stats(values: List[float]) -> Dict[str, Any]:
 
 
 # ==========================
-# READ DETECTOR OUTPUT
+# READ DETECTOR CONTEXT FROM SQLITE
 # ==========================
 
-def load_detector_context(findings_file: Path) -> Dict[str, Any]:
+def load_detector_context(connection: Any) -> Dict[str, Any]:
     """
-    Reads graph_findings.jsonl and extracts:
-    - detector window size and step
-    - which node alerted in which window
-    - basic run summary
+    Loads finalized detector windows and alerted node/window pairs from SQLite.
     """
 
     window_size = 300
     window_step = 300
-    detector_summary: Dict[str, Any] = {}
     alerted_nodes_by_window: Dict[str, Set[str]] = defaultdict(set)
     alert_windows_without_node: Set[str] = set()
     window_summaries: Dict[str, Dict[str, Any]] = {}
+    finalized_window_ids: Set[str] = set()
+    alert_exclusions: List[Dict[str, Any]] = []
 
-    for record in read_jsonl(findings_file):
-        record_type = record.get("type")
+    window_rows = connection.execute(
+        """
+        SELECT window_id, window_start_ts, window_end_ts, summary_json
+        FROM detector_windows
+        WHERE status = 'finalized'
+        ORDER BY window_start_ts
+        """
+    ).fetchall()
+    for row in window_rows:
+        window_id = row["window_id"]
+        finalized_window_ids.add(window_id)
+        summary = json_loads(row["summary_json"], default={})
+        window_summaries[window_id] = summary if isinstance(summary, dict) else {}
 
-        if record_type == "detector_run_summary":
-            detector_summary = record
-            window_size = safe_int(record.get("window_size_seconds")) or 300
-            window_step = safe_int(record.get("window_step_seconds")) or window_size
-
-        elif record_type == "window_summary":
-            window_id = record.get("window_id")
-            if window_id:
-                window_summaries[window_id] = record
-
-        elif record_type == "alert":
-            node = record.get("node")
-            window = record.get("window", {})
-            window_id = window.get("window_id") or record.get("window_id")
-
-            if window_id and node:
-                alerted_nodes_by_window[window_id].add(node)
-            elif window_id:
-                # Fallback only. If an alert has no node, skip the whole window.
-                alert_windows_without_node.add(window_id)
+    alert_rows = connection.execute(
+        """
+        SELECT
+            alerts.node,
+            alerts.window_id,
+            detector_windows.window_start_ts,
+            detector_windows.window_end_ts
+        FROM alerts
+        JOIN detector_windows ON detector_windows.window_id = alerts.window_id
+        WHERE detector_windows.status = 'finalized'
+        ORDER BY detector_windows.window_start_ts, alerts.node
+        """
+    ).fetchall()
+    for row in alert_rows:
+        window_id = row["window_id"]
+        node = row["node"]
+        if node:
+            alerted_nodes_by_window[window_id].add(node)
+            alert_exclusions.append({
+                "node": node,
+                "window_id": window_id,
+                "window_start_ts": row["window_start_ts"],
+                "window_end_ts": row["window_end_ts"],
+            })
+        else:
+            alert_windows_without_node.add(window_id)
 
     return {
         "window_size": window_size,
         "window_step": window_step,
-        "detector_summary": detector_summary,
+        "detector_summary": {
+            "detector": "networkx_graph_detector_v2_windowed_edge_aware",
+            "total_windows": len(finalized_window_ids),
+            "total_alerts": len(alert_rows),
+        },
+        "finalized_window_ids": finalized_window_ids,
         "alerted_nodes_by_window": alerted_nodes_by_window,
         "alert_windows_without_node": alert_windows_without_node,
+        "alert_exclusions": alert_exclusions,
         "window_summaries": window_summaries,
     }
 
@@ -319,13 +324,14 @@ def update_destination_observation(observation: Dict[str, Any], event: Dict[str,
 
 
 def build_clean_window_observations(
-    zeek_events_file: Path,
+    connection: Any,
     detector_context: Dict[str, Any],
 ) -> Tuple[Dict[Tuple[str, str], Dict[str, Any]], Dict[str, int]]:
     window_size = detector_context["window_size"]
     window_step = detector_context["window_step"]
     alerted_nodes_by_window = detector_context["alerted_nodes_by_window"]
     alert_windows_without_node = detector_context["alert_windows_without_node"]
+    finalized_window_ids = detector_context["finalized_window_ids"]
 
     observations: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
@@ -333,12 +339,20 @@ def build_clean_window_observations(
         "events_read": 0,
         "events_used_for_baseline": 0,
         "events_skipped_missing_timestamp": 0,
+        "events_skipped_outside_finalized_windows": 0,
         "events_skipped_alert_window_without_node": 0,
         "events_skipped_related_to_alerted_node": 0,
     }
 
-    for event in read_jsonl(zeek_events_file):
+    rows = connection.execute(
+        "SELECT event_json FROM raw_events ORDER BY id"
+    )
+    for row in rows:
         stats["events_read"] += 1
+        event = json_loads(row["event_json"])
+        if not isinstance(event, dict):
+            print("[!] Skipped invalid event_json row in raw_events")
+            continue
 
         ts_raw = event.get("ts")
         if ts_raw is None:
@@ -353,6 +367,10 @@ def build_clean_window_observations(
             continue
 
         for window_id in window_ids_for_event(ts, window_size, window_step):
+            if window_id not in finalized_window_ids:
+                stats["events_skipped_outside_finalized_windows"] += 1
+                continue
+
             if window_id in alert_windows_without_node:
                 stats["events_skipped_alert_window_without_node"] += 1
                 continue
@@ -507,9 +525,11 @@ def build_device_baselines(
     return {
         "type": "device_baselines",
         "created_at": now_utc(),
-        "source_files": {
-            "zeek_events_file": str(ZEEK_EVENTS_FILE),
-            "graph_findings_file": str(GRAPH_FINDINGS_FILE),
+        "source_database": {
+            "database_file": "soc_events.db",
+            "event_table": "raw_events",
+            "window_table": "detector_windows",
+            "alert_table": "alerts",
         },
         "windowing": {
             "window_size_seconds": detector_context["window_size"],
@@ -548,21 +568,48 @@ def save_baseline(baseline: Dict[str, Any], output_file: Path) -> None:
         file.write("\n")
 
 
+def save_baselines_to_sqlite(connection: Any, baseline: Dict[str, Any]) -> None:
+    updated_at = utc_now_iso()
+    with connection:
+        for node, device_baseline in baseline["devices"].items():
+            connection.execute(
+                """
+                INSERT INTO device_baselines (
+                    node, baseline_status, baseline_confidence,
+                    baseline_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(node) DO UPDATE SET
+                    baseline_status = excluded.baseline_status,
+                    baseline_confidence = excluded.baseline_confidence,
+                    baseline_json = excluded.baseline_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    node,
+                    device_baseline["baseline_status"],
+                    device_baseline["baseline_confidence"],
+                    json_dumps(device_baseline),
+                    updated_at,
+                ),
+            )
+
+
 # ==========================
 # MAIN
 # ==========================
 
 def main() -> None:
     print("[+] Starting baseline builder")
-    print(f"[+] Reading detector findings from: {GRAPH_FINDINGS_FILE}")
-    print(f"[+] Reading Zeek events from: {ZEEK_EVENTS_FILE}")
-    print(f"[+] Writing baseline to: {BASELINE_OUTPUT_FILE}")
+    print("[+] Reading finalized windows, alerts, and raw events from SQLite")
+    print(f"[+] Compatibility JSON export: {BASELINE_OUTPUT_FILE}")
     print()
 
-    detector_context = load_detector_context(GRAPH_FINDINGS_FILE)
+    init_db()
+    connection = connect_db()
+    detector_context = load_detector_context(connection)
 
     observations, build_stats = build_clean_window_observations(
-        zeek_events_file=ZEEK_EVENTS_FILE,
+        connection=connection,
         detector_context=detector_context,
     )
 
@@ -572,14 +619,20 @@ def main() -> None:
         build_stats=build_stats,
     )
 
+    save_baselines_to_sqlite(connection, baseline)
     save_baseline(baseline, BASELINE_OUTPUT_FILE)
+    connection.close()
 
     print("[+] Baseline build finished")
-    print(f"[+] Devices with baseline: {baseline['build_stats']['device_count']}")
-    print(f"[+] Events read: {build_stats['events_read']}")
+    print(f"[+] Finalized windows read: {detector_context['detector_summary']['total_windows']}")
+    print(f"[+] Alerts read: {detector_context['detector_summary']['total_alerts']}")
+    print(f"[+] Alerted node/window exclusions: {len(detector_context['alert_exclusions'])}")
+    print(f"[+] Raw events read: {build_stats['events_read']}")
     print(f"[+] Events used for baseline: {build_stats['events_used_for_baseline']}")
     print(f"[+] Events skipped because related to alerted nodes: {build_stats['events_skipped_related_to_alerted_node']}")
-    print(f"[+] Baseline saved to: {BASELINE_OUTPUT_FILE}")
+    print(f"[+] Devices with baseline: {baseline['build_stats']['device_count']}")
+    print("[+] SQLite device_baselines table updated")
+    print(f"[+] JSON export written to: {BASELINE_OUTPUT_FILE}")
 
 
 if __name__ == "__main__":

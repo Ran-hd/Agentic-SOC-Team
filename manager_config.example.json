@@ -5,6 +5,7 @@
   "max_live_iterations": 0,
 
   "run_collector": true,
+  "collector_read_existing_logs": true,
   "collector_warmup_seconds": 10,
   "stop_collector_when_manager_stops": true,
 

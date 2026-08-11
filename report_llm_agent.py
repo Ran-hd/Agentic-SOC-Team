@@ -2,14 +2,11 @@
 Report LLM Agent for an Agentic SOC project.
 
 What it does:
-- Reads detector alerts from graph_findings.jsonl
-- Reads Baseline Agent results from baseline_llm_findings.jsonl
-- Reads Knowledge Agent results from knowledge_llm_findings.jsonl
-- Reads Decision Agent results from decision_llm_findings.jsonl
-- Reads Response Executor results from response_actions.jsonl
+- Reads detector and agent pipeline results from SQLite
 - Writes one SOC-style incident report for every decision
 - Writes a notification message when notification is required
 - Optionally sends the notification by email if SMTP is configured
+- Stores report metadata in SQLite and keeps a JSONL compatibility export
 
 Important:
 - This script does NOT decide the verdict.
@@ -47,19 +44,14 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from soc_db import connect_db, init_db, json_dumps, json_loads, utc_now_iso
+
 
 # ==========================
 # PATH CONFIGURATION
 # ==========================
 
 PROJECT_DIR = Path(__file__).resolve().parent
-
-GRAPH_FINDINGS_FILE = PROJECT_DIR / "graph_findings.jsonl"
-ALERT_HISTORY_FILE = PROJECT_DIR / "alert_history.jsonl"
-BASELINE_LLM_FINDINGS_FILE = PROJECT_DIR / "baseline_llm_findings.jsonl"
-KNOWLEDGE_LLM_FINDINGS_FILE = PROJECT_DIR / "knowledge_llm_findings.jsonl"
-DECISION_LLM_FINDINGS_FILE = PROJECT_DIR / "decision_llm_findings.jsonl"
-RESPONSE_ACTIONS_FILE = PROJECT_DIR / "response_actions.jsonl"
 
 OUTPUT_FILE = PROJECT_DIR / "report_llm_findings.jsonl"
 LLM_CONFIG_FILE = PROJECT_DIR / "llm_config.json"
@@ -101,6 +93,7 @@ DEFAULT_LLM_CONFIG = {
 DEFAULT_REPORT_CONFIG = {
     "reports_dir": str(REPORTS_DIR),
     "notifications_dir": str(NOTIFICATIONS_DIR),
+    "force_regenerate_reports": False,
 
     # Email sending is OFF by default. The script will still write notification text files.
     "send_email": False,
@@ -131,22 +124,6 @@ def read_json_file(path: Path) -> Dict[str, Any]:
 
     with path.open("r", encoding="utf-8", errors="replace") as file:
         return json.load(file)
-
-
-def read_jsonl(path: Path) -> Iterable[Dict[str, Any]]:
-    if not path.exists():
-        print(f"[!] File not found: {path}")
-        return
-
-    with path.open("r", encoding="utf-8", errors="replace") as file:
-        for line_number, line in enumerate(file, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                print(f"[!] Skipped invalid JSON in {path.name} at line {line_number}")
 
 
 def write_jsonl(path: Path, records: Iterable[Dict[str, Any]], overwrite: bool = True) -> None:
@@ -255,6 +232,7 @@ def load_config() -> Dict[str, Any]:
 
         "reports_dir": Path(env_or_config(report_merged, "REPORTS_DIR", "reports_dir", DEFAULT_REPORT_CONFIG["reports_dir"])),
         "notifications_dir": Path(env_or_config(report_merged, "NOTIFICATIONS_DIR", "notifications_dir", DEFAULT_REPORT_CONFIG["notifications_dir"])),
+        "force_regenerate_reports": env_bool_or_config(report_merged, "FORCE_REGENERATE_REPORTS", "force_regenerate_reports", DEFAULT_REPORT_CONFIG["force_regenerate_reports"]),
         "send_email": env_bool_or_config(report_merged, "SEND_EMAIL", "send_email", DEFAULT_REPORT_CONFIG["send_email"]),
         "email_subject_prefix": env_or_config(report_merged, "EMAIL_SUBJECT_PREFIX", "email_subject_prefix", DEFAULT_REPORT_CONFIG["email_subject_prefix"]),
         "analyst_email": env_or_config(report_merged, "ANALYST_EMAIL", "analyst_email", DEFAULT_REPORT_CONFIG["analyst_email"]),
@@ -274,71 +252,82 @@ def load_config() -> Dict[str, Any]:
 
 
 # ==========================
-# INPUT LOADING
+# SQLITE INPUT LOADING
 # ==========================
 
-def load_current_alerts_by_id(path: Path) -> Dict[str, Dict[str, Any]]:
-    alerts = {}
-    for record in read_jsonl(path):
-        if record.get("type") != "alert":
-            continue
-        if record.get("is_alert") is False:
-            continue
-        alert_id = record.get("alert_id")
-        if alert_id:
-            alerts[alert_id] = record
-    return alerts
+def load_report_inputs(
+    connection: Any,
+    limit: int,
+    force_regenerate: bool,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    rows = connection.execute(
+        """
+        SELECT
+            alerts.alert_id,
+            alerts.alert_json,
+            baseline_findings.finding_json AS baseline_finding_json,
+            knowledge_findings.finding_json AS knowledge_finding_json,
+            decision_findings.decision_json,
+            reports.alert_id AS existing_report_id
+        FROM alerts
+        LEFT JOIN baseline_findings ON baseline_findings.alert_id = alerts.alert_id
+        LEFT JOIN knowledge_findings ON knowledge_findings.alert_id = alerts.alert_id
+        LEFT JOIN decision_findings ON decision_findings.alert_id = alerts.alert_id
+        LEFT JOIN reports ON reports.alert_id = alerts.alert_id
+        ORDER BY alerts.created_at, alerts.alert_id
+        """
+    ).fetchall()
 
-
-def load_findings_by_alert_id(path: Path, expected_type: str) -> Dict[str, Dict[str, Any]]:
-    findings: Dict[str, Dict[str, Any]] = {}
-
-    for record in read_jsonl(path):
-        if record.get("type") != expected_type:
-            continue
-
-        alert_id = record.get("input_alert_id") or record.get("alert_id")
-        if not alert_id:
-            continue
-
-        findings[alert_id] = record
-
-    return findings
-
-
-def load_decision_findings(path: Path, limit: int) -> List[Dict[str, Any]]:
-    decisions = []
-
-    for record in read_jsonl(path):
-        if record.get("type") != "decision_llm_finding":
+    report_inputs = []
+    skipped_existing = 0
+    for row in rows:
+        if row["existing_report_id"] is not None and not force_regenerate:
+            skipped_existing += 1
             continue
 
-        decisions.append(record)
-
-        if limit > 0 and len(decisions) >= limit:
-            break
-
-    return decisions
-
-
-def load_response_actions_by_alert_id(path: Path) -> Dict[str, List[Dict[str, Any]]]:
-    grouped: Dict[str, List[Dict[str, Any]]] = {}
-
-    for record in read_jsonl(path):
-        if record.get("type") != "response_action":
+        alert = json_loads(row["alert_json"])
+        if not isinstance(alert, dict):
+            print(f"[!] Skipped {row['alert_id']}: invalid alert_json in SQLite")
             continue
 
-        alert_id = record.get("input_alert_id") or record.get("alert_id")
-        if not alert_id:
-            continue
+        if limit <= 0 or len(report_inputs) < limit:
+            baseline_finding = json_loads(row["baseline_finding_json"])
+            knowledge_finding = json_loads(row["knowledge_finding_json"])
+            decision_finding = json_loads(row["decision_json"])
+            report_inputs.append({
+                "alert_id": row["alert_id"],
+                "alert": alert,
+                "baseline_finding": baseline_finding if isinstance(baseline_finding, dict) else None,
+                "knowledge_finding": knowledge_finding if isinstance(knowledge_finding, dict) else None,
+                "decision_finding": decision_finding if isinstance(decision_finding, dict) else None,
+            })
 
-        grouped.setdefault(alert_id, []).append(record)
-
-    return grouped
+    return report_inputs, len(rows), skipped_existing
 
 
-def load_alert_history(path: Path) -> List[Dict[str, Any]]:
-    return list(read_jsonl(path) or [])
+def load_response_actions(connection: Any, alert_id: str) -> List[Dict[str, Any]]:
+    actions = []
+    rows = connection.execute(
+        "SELECT result_json FROM response_actions WHERE alert_id = ? ORDER BY id",
+        (alert_id,),
+    ).fetchall()
+    for row in rows:
+        action = json_loads(row["result_json"])
+        if isinstance(action, dict):
+            actions.append(action)
+    return actions
+
+
+def load_all_database_reports(connection: Any) -> List[Dict[str, Any]]:
+    report_records = []
+    rows = connection.execute(
+        "SELECT report_json FROM reports ORDER BY id"
+    ).fetchall()
+    for row in rows:
+        report = json_loads(row["report_json"])
+        if isinstance(report, dict):
+            report_records.append(report)
+    return report_records
 
 
 # ==========================
@@ -1074,56 +1063,119 @@ def main() -> None:
 
     print("[+] Starting Report LLM Agent")
     print(f"[+] Project folder: {PROJECT_DIR}")
-    print(f"[+] Reading alerts from: {GRAPH_FINDINGS_FILE}")
-    print(f"[+] Reading baseline findings from: {BASELINE_LLM_FINDINGS_FILE}")
-    print(f"[+] Reading knowledge findings from: {KNOWLEDGE_LLM_FINDINGS_FILE}")
-    print(f"[+] Reading decision findings from: {DECISION_LLM_FINDINGS_FILE}")
-    print(f"[+] Reading response actions from: {RESPONSE_ACTIONS_FILE}")
-    print(f"[+] Writing report records to: {OUTPUT_FILE}")
+    print("[+] Reading incident context from SQLite")
+    print(f"[+] Compatibility JSONL export: {OUTPUT_FILE}")
     print(f"[+] Reports folder: {config['reports_dir']}")
     print(f"[+] Notifications folder: {config['notifications_dir']}")
     print(f"[+] LLM provider: {config['llm_provider']}")
     print(f"[+] LLM model: {config.get('llm_model') or 'mock'}")
     print(f"[+] Email sending enabled: {config['send_email']}")
+    print(f"[+] Force regenerate reports: {config['force_regenerate_reports']}")
     print()
 
-    alerts_by_id = load_current_alerts_by_id(GRAPH_FINDINGS_FILE)
-    baseline_findings = load_findings_by_alert_id(BASELINE_LLM_FINDINGS_FILE, "baseline_llm_finding")
-    knowledge_findings = load_findings_by_alert_id(KNOWLEDGE_LLM_FINDINGS_FILE, "knowledge_llm_finding")
-    decisions = load_decision_findings(DECISION_LLM_FINDINGS_FILE, config["max_reports_to_generate"])
-    response_actions_by_alert_id = load_response_actions_by_alert_id(RESPONSE_ACTIONS_FILE)
+    init_db()
+    connection = connect_db()
+    report_inputs, alerts_read, skipped_existing = load_report_inputs(
+        connection,
+        config["max_reports_to_generate"],
+        config["force_regenerate_reports"],
+    )
 
-    if not decisions:
-        print("[!] No decision_llm_finding records found. Nothing to report.")
-        return
+    inserted_results = []
+    skipped_missing_decision = 0
+    reports_generated = 0
+    notifications_generated = 0
+    emails_attempted = 0
+    emails_sent = 0
+    emails_skipped = 0
 
-    results = []
+    for index, report_input in enumerate(report_inputs, start=1):
+        alert_id = report_input["alert_id"]
+        decision_finding = report_input["decision_finding"]
+        if decision_finding is None:
+            print(f"[!] Skipping report for {alert_id}: decision finding is missing")
+            skipped_missing_decision += 1
+            continue
 
-    for index, decision_finding in enumerate(decisions, start=1):
-        alert_id = decision_finding.get("input_alert_id") or decision_finding.get("alert_id")
         node = decision_finding.get("node")
+        response_actions = load_response_actions(connection, alert_id)
 
-        print(f"[+] Writing report {index}/{len(decisions)}: {alert_id} | node={node}")
+        print(f"[+] Writing report {index}/{len(report_inputs)}: {alert_id} | node={node}")
 
         result = generate_one_report(
             decision_finding=decision_finding,
-            alert=alerts_by_id.get(alert_id),
-            baseline_finding=baseline_findings.get(alert_id),
-            knowledge_finding=knowledge_findings.get(alert_id),
-            response_actions=response_actions_by_alert_id.get(alert_id, []),
+            alert=report_input["alert"],
+            baseline_finding=report_input["baseline_finding"],
+            knowledge_finding=report_input["knowledge_finding"],
+            response_actions=response_actions,
             config=config,
         )
-        results.append(result)
+        reports_generated += 1
+        notifications_generated += int(bool(result.get("notification_path")))
+        email_attempted = bool(
+            result.get("notification_required") and result.get("email_send_enabled")
+        )
+        emails_attempted += int(email_attempted)
+        emails_sent += int(bool(result.get("email_sent")))
+        emails_skipped += int(not email_attempted)
+
+        with connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO reports (
+                    alert_id, report_path, notification_path,
+                    report_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(alert_id) DO UPDATE SET
+                    report_path = excluded.report_path,
+                    notification_path = excluded.notification_path,
+                    report_json = excluded.report_json,
+                    created_at = excluded.created_at
+                """,
+                (
+                    alert_id,
+                    result.get("report_path"),
+                    result.get("notification_path"),
+                    json_dumps(result),
+                    result.get("created_at") or utc_now_iso(),
+                ),
+            )
+        if cursor.rowcount == 1:
+            inserted_results.append(result)
 
         if config["llm_provider"] != "mock":
             time.sleep(0.2)
 
-    write_jsonl(OUTPUT_FILE, results, overwrite=config["overwrite_output_file"])
+    export_written = False
+    if inserted_results:
+        if config["overwrite_output_file"]:
+            export_records = load_all_database_reports(connection)
+        else:
+            export_records = inserted_results
+        write_jsonl(
+            OUTPUT_FILE,
+            export_records,
+            overwrite=config["overwrite_output_file"],
+        )
+        export_written = True
+
+    connection.close()
 
     print()
     print("[+] Report generation finished")
-    print(f"[+] Records written: {len(results)}")
-    print(f"[+] Output file: {OUTPUT_FILE}")
+    print(f"[+] Alerts read: {alerts_read}")
+    print(f"[+] Reports skipped because already exist: {skipped_existing}")
+    print(f"[+] Reports skipped because decision is missing: {skipped_missing_decision}")
+    print(f"[+] Reports generated: {reports_generated}")
+    print(f"[+] Notifications generated: {notifications_generated}")
+    print(f"[+] Emails attempted: {emails_attempted}")
+    print(f"[+] Emails sent: {emails_sent}")
+    print(f"[+] Emails skipped: {emails_skipped}")
+    print(f"[+] Rows inserted into SQLite: {len(inserted_results)}")
+    if export_written:
+        print(f"[+] JSONL export written to: {OUTPUT_FILE}")
+    else:
+        print("[+] No new JSONL export records were needed")
 
 
 if __name__ == "__main__":

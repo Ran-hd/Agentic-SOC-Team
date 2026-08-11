@@ -2,16 +2,17 @@
 Executor Agent for an Agentic SOC project.
 
 What it does:
-- Reads final decisions from decision_llm_findings.jsonl
+- Reads final decisions from SQLite
 - Executes only supported response actions using deterministic code
 - Supports dry_run so actions can be simulated safely
-- Writes response action records to response_actions.jsonl
+- Writes response action records to SQLite
+- Keeps response_actions.jsonl as a compatibility export
 
 Important:
 - This script is NOT an LLM.
 - It does not decide whether an incident is malicious.
 - It only follows the structured recommendation produced by decision_llm_agent.py.
-- The later Report Writer LLM Agent can use response_actions.jsonl to write SOC reports
+- The later Report Writer LLM Agent can use the SQLite results to write SOC reports
   and notification messages.
 
 Supported actions:
@@ -47,6 +48,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from soc_db import connect_db, init_db, json_dumps, json_loads, utc_now_iso
+
 
 # ==========================
 # PATH CONFIGURATION
@@ -54,7 +57,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
-DECISION_FINDINGS_FILE = PROJECT_DIR / "decision_llm_findings.jsonl"
 OUTPUT_FILE = PROJECT_DIR / "response_actions.jsonl"
 CONFIG_FILE = PROJECT_DIR / "executor_config.json"
 
@@ -134,26 +136,6 @@ def read_json_file(path: Path) -> Dict[str, Any]:
 
     with path.open("r", encoding="utf-8", errors="replace") as file:
         return json.load(file)
-
-
-def read_jsonl(path: Path) -> Iterable[Dict[str, Any]]:
-    if not path.exists():
-        print(f"[!] File not found: {path}")
-        return
-
-    with path.open("r", encoding="utf-8", errors="replace") as file:
-        for line_number, line in enumerate(file, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                parsed = json.loads(line)
-            except json.JSONDecodeError:
-                print(f"[!] Skipped invalid JSON in {path.name} at line {line_number}")
-                continue
-
-            if isinstance(parsed, dict):
-                yield parsed
 
 
 def write_jsonl(path: Path, records: Iterable[Dict[str, Any]], overwrite: bool = True) -> None:
@@ -237,26 +219,58 @@ def stable_slug(value: Any) -> str:
 
 
 # ==========================
-# INPUT LOADING
+# SQLITE INPUT LOADING
 # ==========================
 
-def load_decision_records(path: Path, limit: int) -> List[Dict[str, Any]]:
-    records = []
+def load_pending_decisions(
+    connection: Any,
+    limit: int,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    rows = connection.execute(
+        """
+        SELECT
+            decision_findings.decision_json,
+            EXISTS (
+                SELECT 1
+                FROM response_actions
+                WHERE response_actions.alert_id = decision_findings.alert_id
+            ) AS actions_already_exist
+        FROM decision_findings
+        ORDER BY decision_findings.created_at, decision_findings.alert_id
+        """
+    ).fetchall()
 
-    for record in read_jsonl(path):
-        if record.get("type") != "decision_llm_finding":
+    pending_decisions = []
+    skipped_existing = 0
+    for row in rows:
+        if row["actions_already_exist"]:
+            skipped_existing += 1
             continue
 
-        decision = record.get("decision")
-        if not isinstance(decision, dict):
+        decision_record = json_loads(row["decision_json"])
+        if not isinstance(decision_record, dict):
+            print("[!] Skipped decision with invalid decision_json in SQLite")
+            continue
+        if not isinstance(decision_record.get("decision"), dict):
+            print("[!] Skipped SQLite decision without a valid decision object")
             continue
 
-        records.append(record)
+        if limit <= 0 or len(pending_decisions) < limit:
+            pending_decisions.append(decision_record)
 
-        if limit > 0 and len(records) >= limit:
-            break
+    return pending_decisions, len(rows), skipped_existing
 
-    return records
+
+def load_all_database_action_results(connection: Any) -> List[Dict[str, Any]]:
+    results = []
+    rows = connection.execute(
+        "SELECT result_json FROM response_actions ORDER BY id"
+    ).fetchall()
+    for row in rows:
+        result = json_loads(row["result_json"])
+        if isinstance(result, dict):
+            results.append(result)
+    return results
 
 
 def get_decision(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -732,19 +746,24 @@ def main() -> None:
 
     print("[+] Starting Executor Agent")
     print(f"[+] Project folder: {PROJECT_DIR}")
-    print(f"[+] Reading decisions from: {DECISION_FINDINGS_FILE}")
-    print(f"[+] Writing response actions to: {OUTPUT_FILE}")
+    print("[+] Reading decisions from SQLite")
+    print(f"[+] Compatibility JSONL export: {OUTPUT_FILE}")
     print(f"[+] Dry run: {config['dry_run']}")
     print(f"[+] Target firewall: {config['target_firewall']}")
     print()
 
-    decisions = load_decision_records(DECISION_FINDINGS_FILE, config["max_decisions_to_process"])
+    init_db()
+    connection = connect_db()
+    decisions, decisions_read, skipped_existing = load_pending_decisions(
+        connection,
+        config["max_decisions_to_process"],
+    )
 
-    if not decisions:
-        print("[!] No decision records found in decision_llm_findings.jsonl. Nothing to execute.")
-        return
-
-    all_results = []
+    inserted_results = []
+    actions_requested = 0
+    actions_executed = 0
+    dry_run_actions = 0
+    unsupported_actions = 0
 
     for decision_index, decision_record in enumerate(decisions, start=1):
         decision = get_decision(decision_record)
@@ -757,17 +776,69 @@ def main() -> None:
         print(f"    actions={[action.get('action_type') for action in actions]}")
 
         results = execute_decision(decision_record, config)
-        all_results.extend(results)
+        actions_requested += len(results)
+
+        with connection:
+            for result in results:
+                requested_action = result.get("requested_action", {})
+                cursor = connection.execute(
+                    """
+                    INSERT INTO response_actions (
+                        alert_id, action_type, target_type, target_value,
+                        executed, dry_run, result_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        result.get("input_alert_id"),
+                        requested_action.get("action_type"),
+                        requested_action.get("target_type"),
+                        requested_action.get("target_value"),
+                        int(bool(result.get("executed"))),
+                        int(bool(result.get("dry_run"))),
+                        json_dumps(result),
+                        result.get("created_at") or utc_now_iso(),
+                    ),
+                )
+                if cursor.rowcount == 1:
+                    inserted_results.append(result)
+                    actions_executed += int(bool(result.get("executed")))
+                    dry_run_actions += int(result.get("status") == "simulated")
+                    unsupported_actions += int(
+                        result.get("status") == "unsupported"
+                        or requested_action.get("action_type") == "unsupported_action"
+                    )
 
         for result in results:
             print(f"    - {result['requested_action']['action_type']}: {result['status']} | {result['result_message']}")
 
-    write_jsonl(OUTPUT_FILE, all_results, overwrite=config["overwrite_output_file"])
+    export_written = False
+    if inserted_results:
+        if config["overwrite_output_file"]:
+            export_records = load_all_database_action_results(connection)
+        else:
+            export_records = inserted_results
+        write_jsonl(
+            OUTPUT_FILE,
+            export_records,
+            overwrite=config["overwrite_output_file"],
+        )
+        export_written = True
+
+    connection.close()
 
     print()
     print("[+] Executor finished")
-    print(f"[+] Response action records written: {len(all_results)}")
-    print(f"[+] Output file: {OUTPUT_FILE}")
+    print(f"[+] Decisions read: {decisions_read}")
+    print(f"[+] Decisions skipped because actions already exist: {skipped_existing}")
+    print(f"[+] Actions requested: {actions_requested}")
+    print(f"[+] Actions executed: {actions_executed}")
+    print(f"[+] Dry-run actions: {dry_run_actions}")
+    print(f"[+] Unsupported actions: {unsupported_actions}")
+    print(f"[+] Rows inserted into SQLite: {len(inserted_results)}")
+    if export_written:
+        print(f"[+] JSONL export written to: {OUTPUT_FILE}")
+    else:
+        print("[+] No new JSONL export records were needed")
 
 
 if __name__ == "__main__":

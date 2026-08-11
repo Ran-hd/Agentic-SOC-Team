@@ -4,10 +4,10 @@ baseline_llm_agent.py
 Baseline Analysis Agent for an Agentic SOC project.
 
 What it does:
-- Reads detector alerts from graph_findings.jsonl
-- Reads per-device baselines from device_baselines.json
+- Reads detector alerts and per-device baselines from SQLite
 - For each alert, sends ONLY that alert + that device's baseline to an LLM
-- Saves structured baseline analysis to baseline_llm_findings.jsonl
+- Saves structured baseline analysis to SQLite
+- Keeps baseline_llm_findings.jsonl as a compatibility export
 
 Supported LLM modes:
 1. mock
@@ -49,6 +49,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from soc_db import connect_db, init_db, json_dumps, json_loads, utc_now_iso
+
 
 # ==========================
 # PATH CONFIGURATION
@@ -56,8 +58,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
-GRAPH_FINDINGS_FILE = PROJECT_DIR / "graph_findings.jsonl"
-DEVICE_BASELINES_FILE = PROJECT_DIR / "device_baselines.json"
 OUTPUT_FILE = PROJECT_DIR / "baseline_llm_findings.jsonl"
 CONFIG_FILE = PROJECT_DIR / "llm_config.json"
 
@@ -107,22 +107,6 @@ def read_json_file(path: Path) -> Dict[str, Any]:
 
     with path.open("r", encoding="utf-8", errors="replace") as file:
         return json.load(file)
-
-
-def read_jsonl(path: Path) -> Iterable[Dict[str, Any]]:
-    if not path.exists():
-        print(f"[!] File not found: {path}")
-        return
-
-    with path.open("r", encoding="utf-8", errors="replace") as file:
-        for line_number, line in enumerate(file, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                print(f"[!] Skipped invalid JSON in {path.name} at line {line_number}")
 
 
 def write_jsonl(path: Path, records: Iterable[Dict[str, Any]], overwrite: bool = True) -> None:
@@ -200,37 +184,72 @@ def load_config() -> Dict[str, Any]:
 
 
 # ==========================
-# INPUT LOADING
+# SQLITE INPUT LOADING
 # ==========================
 
-def load_alerts(graph_findings_file: Path, limit: int) -> List[Dict[str, Any]]:
-    alerts = []
+def load_pending_alerts(
+    connection: Any,
+    limit: int,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    rows = connection.execute(
+        """
+        SELECT alerts.alert_json, baseline_findings.alert_id AS existing_finding_id
+        FROM alerts
+        LEFT JOIN baseline_findings
+          ON baseline_findings.alert_id = alerts.alert_id
+        ORDER BY alerts.created_at, alerts.alert_id
+        """
+    ).fetchall()
 
-    for record in read_jsonl(graph_findings_file):
-        if record.get("type") != "alert":
+    pending_alerts = []
+    skipped_existing = 0
+    for row in rows:
+        if row["existing_finding_id"] is not None:
+            skipped_existing += 1
             continue
 
-        # Keep this defensive check in case the file format changes later.
-        if record.get("is_alert") is False:
+        alert = json_loads(row["alert_json"])
+        if not isinstance(alert, dict):
+            print("[!] Skipped alert with invalid alert_json in SQLite")
             continue
 
-        alerts.append(record)
+        if alert.get("is_alert") is False:
+            continue
 
-        if limit > 0 and len(alerts) >= limit:
-            break
+        if limit <= 0 or len(pending_alerts) < limit:
+            pending_alerts.append(alert)
 
-    return alerts
+    return pending_alerts, len(rows), skipped_existing
 
 
-def load_device_baselines(device_baselines_file: Path) -> Dict[str, Any]:
-    baseline_root = read_json_file(device_baselines_file)
-    devices = baseline_root.get("devices", {})
+def load_device_baseline(connection: Any, node: Any) -> Optional[Dict[str, Any]]:
+    if not node:
+        return None
 
-    if not isinstance(devices, dict):
-        print("[!] device_baselines.json does not contain a valid 'devices' object.")
-        return {}
+    row = connection.execute(
+        "SELECT baseline_json FROM device_baselines WHERE node = ?",
+        (str(node),),
+    ).fetchone()
+    if row is None:
+        return None
 
-    return devices
+    baseline = json_loads(row["baseline_json"])
+    if not isinstance(baseline, dict):
+        print(f"[!] Invalid baseline_json in SQLite for node {node}")
+        return None
+    return baseline
+
+
+def load_all_database_findings(connection: Any) -> List[Dict[str, Any]]:
+    findings = []
+    rows = connection.execute(
+        "SELECT finding_json FROM baseline_findings ORDER BY id"
+    ).fetchall()
+    for row in rows:
+        finding = json_loads(row["finding_json"])
+        if isinstance(finding, dict):
+            findings.append(finding)
+    return findings
 
 
 # ==========================
@@ -751,42 +770,77 @@ def main() -> None:
 
     print("[+] Starting Baseline LLM Agent")
     print(f"[+] Project folder: {PROJECT_DIR}")
-    print(f"[+] Reading alerts from: {GRAPH_FINDINGS_FILE}")
-    print(f"[+] Reading baselines from: {DEVICE_BASELINES_FILE}")
-    print(f"[+] Writing results to: {OUTPUT_FILE}")
+    print("[+] Reading alerts and device baselines from SQLite")
+    print(f"[+] Compatibility JSONL export: {OUTPUT_FILE}")
     print(f"[+] LLM provider: {config['llm_provider']}")
     print(f"[+] LLM model: {config.get('llm_model') or 'mock'}")
     print()
 
-    alerts = load_alerts(GRAPH_FINDINGS_FILE, config["max_alerts_to_analyze"])
-    devices = load_device_baselines(DEVICE_BASELINES_FILE)
+    init_db()
+    connection = connect_db()
+    alerts, alerts_read, skipped_existing = load_pending_alerts(
+        connection,
+        config["max_alerts_to_analyze"],
+    )
 
-    if not alerts:
-        print("[!] No alert records found in graph_findings.jsonl. Nothing to analyze.")
-        return
-
-    results = []
+    inserted_results = []
+    alerts_analyzed = 0
 
     for index, alert in enumerate(alerts, start=1):
         node = alert.get("node")
         alert_id = alert.get("alert_id")
-        baseline = devices.get(node)
+        baseline = load_device_baseline(connection, node)
 
         print(f"[+] Analyzing alert {index}/{len(alerts)}: {alert_id} | node={node}")
 
         result = analyze_one_alert(alert, baseline, config)
-        results.append(result)
+        alerts_analyzed += 1
+        with connection:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO baseline_findings (
+                    alert_id, node, finding_json, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    alert_id,
+                    node,
+                    json_dumps(result),
+                    result.get("created_at") or utc_now_iso(),
+                ),
+            )
+        if cursor.rowcount == 1:
+            inserted_results.append(result)
 
         # Small delay to be gentle with remote APIs.
         if config["llm_provider"] != "mock":
             time.sleep(0.2)
 
-    write_jsonl(OUTPUT_FILE, results, overwrite=config["overwrite_output_file"])
+    export_written = False
+    if inserted_results:
+        if config["overwrite_output_file"]:
+            export_records = load_all_database_findings(connection)
+        else:
+            export_records = inserted_results
+        write_jsonl(
+            OUTPUT_FILE,
+            export_records,
+            overwrite=config["overwrite_output_file"],
+        )
+        export_written = True
+
+    connection.close()
 
     print()
     print("[+] Baseline LLM analysis finished")
-    print(f"[+] Records written: {len(results)}")
-    print(f"[+] Output file: {OUTPUT_FILE}")
+    print(f"[+] Alerts read: {alerts_read}")
+    print(f"[+] Alerts skipped because finding already exists: {skipped_existing}")
+    print(f"[+] Alerts analyzed: {alerts_analyzed}")
+    print(f"[+] Findings inserted into SQLite: {len(inserted_results)}")
+    if export_written:
+        print(f"[+] JSONL export written to: {OUTPUT_FILE}")
+    else:
+        print("[+] No new JSONL export records were needed")
 
 
 if __name__ == "__main__":

@@ -4,10 +4,10 @@ knowledge_llm_agent.py
 Knowledge Analysis Agent for an Agentic SOC project.
 
 What it does:
-- Reads detector alerts from graph_findings.jsonl
-- Optionally reads compact alert history from alert_history.jsonl
+- Reads detector alerts and related alert history from SQLite
 - Sends each alert + small related history context to an LLM
-- Saves structured knowledge-based analysis to knowledge_llm_findings.jsonl
+- Saves structured knowledge-based analysis to SQLite
+- Keeps knowledge_llm_findings.jsonl as a compatibility export
 
 Important:
 - This agent does NOT use device_baselines.json.
@@ -41,7 +41,9 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from soc_db import connect_db, init_db, json_dumps, json_loads, utc_now_iso
 
 
 # ==========================
@@ -50,8 +52,6 @@ from typing import Any, Dict, Iterable, List, Optional
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
-GRAPH_FINDINGS_FILE = PROJECT_DIR / "graph_findings.jsonl"
-ALERT_HISTORY_FILE = PROJECT_DIR / "alert_history.jsonl"
 OUTPUT_FILE = PROJECT_DIR / "knowledge_llm_findings.jsonl"
 CONFIG_FILE = PROJECT_DIR / "llm_config.json"
 
@@ -105,22 +105,6 @@ def read_json_file(path: Path) -> Dict[str, Any]:
 
     with path.open("r", encoding="utf-8", errors="replace") as file:
         return json.load(file)
-
-
-def read_jsonl(path: Path) -> Iterable[Dict[str, Any]]:
-    if not path.exists():
-        print(f"[!] File not found: {path}")
-        return
-
-    with path.open("r", encoding="utf-8", errors="replace") as file:
-        for line_number, line in enumerate(file, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                print(f"[!] Skipped invalid JSON in {path.name} at line {line_number}")
 
 
 def write_jsonl(path: Path, records: Iterable[Dict[str, Any]], overwrite: bool = True) -> None:
@@ -199,34 +183,90 @@ def load_config() -> Dict[str, Any]:
 
 
 # ==========================
-# INPUT LOADING
+# SQLITE INPUT LOADING
 # ==========================
 
 
-def load_alerts(graph_findings_file: Path, limit: int) -> List[Dict[str, Any]]:
-    alerts = []
+def load_pending_alerts(
+    connection: Any,
+    limit: int,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    rows = connection.execute(
+        """
+        SELECT
+            alerts.alert_json,
+            alerts.created_at,
+            knowledge_findings.alert_id AS existing_finding_id
+        FROM alerts
+        LEFT JOIN knowledge_findings
+          ON knowledge_findings.alert_id = alerts.alert_id
+        ORDER BY alerts.created_at, alerts.alert_id
+        """
+    ).fetchall()
 
-    for record in read_jsonl(graph_findings_file):
-        if record.get("type") != "alert":
+    pending_alerts = []
+    skipped_existing = 0
+    for row in rows:
+        if row["existing_finding_id"] is not None:
+            skipped_existing += 1
             continue
 
-        # Keep this defensive check in case the file format changes later.
-        if record.get("is_alert") is False:
+        alert = json_loads(row["alert_json"])
+        if not isinstance(alert, dict):
+            print("[!] Skipped alert with invalid alert_json in SQLite")
             continue
 
-        alerts.append(record)
+        if alert.get("is_alert") is False:
+            continue
 
-        if limit > 0 and len(alerts) >= limit:
-            break
+        if limit <= 0 or len(pending_alerts) < limit:
+            alert["_database_created_at"] = row["created_at"]
+            pending_alerts.append(alert)
 
-    return alerts
+    return pending_alerts, len(rows), skipped_existing
 
 
-def load_alert_history(alert_history_file: Path) -> List[Dict[str, Any]]:
-    if not alert_history_file.exists():
-        return []
+def load_database_alert_history(connection: Any) -> List[Dict[str, Any]]:
+    history = []
+    rows = connection.execute(
+        "SELECT alert_json, created_at FROM alerts ORDER BY created_at, alert_id"
+    ).fetchall()
+    for row in rows:
+        alert = json_loads(row["alert_json"])
+        if not isinstance(alert, dict):
+            continue
 
-    return list(read_jsonl(alert_history_file))
+        window = alert.get("window", {})
+        triggers = alert.get("triggers", [])
+        history.append({
+            "alert_id": alert.get("alert_id"),
+            "node": alert.get("node"),
+            "window_id": window.get("window_id"),
+            "window_start": window.get("window_start"),
+            "window_end": window.get("window_end"),
+            "window_end_ts": window.get("window_end_ts"),
+            "created_at": row["created_at"],
+            "priority_score": alert.get("priority_score"),
+            "trigger_ids": [trigger.get("id") for trigger in triggers if trigger.get("id")],
+            "trigger_categories": sorted({
+                trigger.get("category") for trigger in triggers if trigger.get("category")
+            }),
+            "graph_metrics": alert.get("graph_metrics", {}),
+            "behavior_features": alert.get("behavior_features", {}),
+        })
+    return history
+
+
+def load_all_database_findings(connection: Any) -> List[Dict[str, Any]]:
+    findings = []
+    rows = connection.execute(
+        "SELECT finding_json FROM knowledge_findings ORDER BY id"
+    ).fetchall()
+    for row in rows:
+        finding = json_loads(row["finding_json"])
+        if isinstance(finding, dict):
+            findings.append(finding)
+    return findings
 
 
 # ==========================
@@ -315,22 +355,41 @@ def related_history_for_alert(alert: Dict[str, Any], history: List[Dict[str, Any
     node = alert.get("node")
     alert_id = alert.get("alert_id")
     window_end_ts = alert.get("window", {}).get("window_end_ts")
+    created_at = alert.get("_database_created_at")
+    trigger_ids = {
+        trigger.get("id") for trigger in alert.get("triggers", []) if trigger.get("id")
+    }
+    trigger_categories = {
+        trigger.get("category")
+        for trigger in alert.get("triggers", [])
+        if trigger.get("category")
+    }
 
     related = []
     for record in history:
         if record.get("alert_id") == alert_id:
             continue
-        if record.get("node") != node:
+
+        same_node = bool(node) and record.get("node") == node
+        similar_triggers = bool(
+            trigger_ids.intersection(record.get("trigger_ids", []))
+            or trigger_categories.intersection(record.get("trigger_categories", []))
+        )
+        if not same_node and not similar_triggers:
             continue
 
-        # Prefer history before the current alert, but keep useful same-node context even if timestamps are missing.
+        # Related context must precede the current alert by event time or insertion time.
         record_ts = record.get("window_end_ts")
+        is_earlier = False
         if window_end_ts is not None and record_ts is not None:
             try:
-                if float(record_ts) > float(window_end_ts):
-                    continue
+                is_earlier = float(record_ts) < float(window_end_ts)
             except (TypeError, ValueError):
                 pass
+        if created_at and record.get("created_at"):
+            is_earlier = is_earlier or str(record["created_at"]) < str(created_at)
+        if not is_earlier:
+            continue
 
         related.append({
             "alert_id": record.get("alert_id"),
@@ -735,12 +794,12 @@ def analyze_one_alert(
     history: List[Dict[str, Any]],
     config: Dict[str, Any],
 ) -> Dict[str, Any]:
-    reduced_alert = reduce_alert_for_llm(alert)
     reduced_history = related_history_for_alert(
-        reduced_alert,
+        alert,
         history,
         limit=config["related_history_limit"],
     )
+    reduced_alert = reduce_alert_for_llm(alert)
 
     started_at = now_utc()
     provider = config["llm_provider"]
@@ -801,21 +860,23 @@ def main() -> None:
 
     print("[+] Starting Knowledge LLM Agent")
     print(f"[+] Project folder: {PROJECT_DIR}")
-    print(f"[+] Reading alerts from: {GRAPH_FINDINGS_FILE}")
-    print(f"[+] Reading alert history from: {ALERT_HISTORY_FILE}")
-    print(f"[+] Writing results to: {OUTPUT_FILE}")
+    print("[+] Reading alerts and related alert history from SQLite")
+    print(f"[+] Compatibility JSONL export: {OUTPUT_FILE}")
     print(f"[+] LLM provider: {config['llm_provider']}")
     print(f"[+] LLM model: {config.get('llm_model') or 'mock'}")
     print()
 
-    alerts = load_alerts(GRAPH_FINDINGS_FILE, config["max_alerts_to_analyze"])
-    history = load_alert_history(ALERT_HISTORY_FILE)
+    init_db()
+    connection = connect_db()
+    alerts, alerts_read, skipped_existing = load_pending_alerts(
+        connection,
+        config["max_alerts_to_analyze"],
+    )
+    history = load_database_alert_history(connection)
 
-    if not alerts:
-        print("[!] No alert records found in graph_findings.jsonl. Nothing to analyze.")
-        return
-
-    results = []
+    inserted_results = []
+    alerts_analyzed = 0
+    related_history_items_loaded = 0
 
     for index, alert in enumerate(alerts, start=1):
         node = alert.get("node")
@@ -824,18 +885,55 @@ def main() -> None:
         print(f"[+] Analyzing alert {index}/{len(alerts)}: {alert_id} | node={node}")
 
         result = analyze_one_alert(alert, history, config)
-        results.append(result)
+        alerts_analyzed += 1
+        related_history_items_loaded += int(result.get("related_history_count", 0))
+        with connection:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO knowledge_findings (
+                    alert_id, node, finding_json, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    alert_id,
+                    node,
+                    json_dumps(result),
+                    result.get("created_at") or utc_now_iso(),
+                ),
+            )
+        if cursor.rowcount == 1:
+            inserted_results.append(result)
 
         # Small delay to be gentle with remote APIs.
         if config["llm_provider"] != "mock":
             time.sleep(0.2)
 
-    write_jsonl(OUTPUT_FILE, results, overwrite=config["overwrite_output_file"])
+    export_written = False
+    if inserted_results:
+        if config["overwrite_output_file"]:
+            export_records = load_all_database_findings(connection)
+        else:
+            export_records = inserted_results
+        write_jsonl(
+            OUTPUT_FILE,
+            export_records,
+            overwrite=config["overwrite_output_file"],
+        )
+        export_written = True
+
+    connection.close()
 
     print()
     print("[+] Knowledge LLM analysis finished")
-    print(f"[+] Records written: {len(results)}")
-    print(f"[+] Output file: {OUTPUT_FILE}")
+    print(f"[+] Alerts read: {alerts_read}")
+    print(f"[+] Alerts skipped because finding already exists: {skipped_existing}")
+    print(f"[+] Alerts analyzed: {alerts_analyzed}")
+    print(f"[+] Related history items loaded: {related_history_items_loaded}")
+    print(f"[+] Findings inserted into SQLite: {len(inserted_results)}")
+    if export_written:
+        print(f"[+] JSONL export written to: {OUTPUT_FILE}")
+    else:
+        print("[+] No new JSONL export records were needed")
 
 
 if __name__ == "__main__":

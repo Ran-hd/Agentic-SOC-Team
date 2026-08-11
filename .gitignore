@@ -4,7 +4,17 @@ executor_config.json
 report_llm_config.json
 manager_config.json
 manager_state.json
+collector_state.json
+detector_state.json
+detector_pending_events.jsonl
+soc_events.db
+soc_events.db-wal
+soc_events.db-shm
+detector_open_windows.json
 .env
+
+# optional local manager variants
+manager_config.live.json
 
 # Python cache
 __pycache__/

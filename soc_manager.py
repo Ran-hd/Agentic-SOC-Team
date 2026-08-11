@@ -11,8 +11,8 @@ What it does:
 - Updates the baseline from clean traffic.
 - Runs the LLM agents, executor, and report writer only when new alerts exist
   unless the config says otherwise.
-- Tracks processed alert IDs in manager_state.json so the same alert is not
-  handled repeatedly in live mode.
+- Tracks processed alerts and manager state in SQLite.
+- Keeps manager_state.json and manager_runs.jsonl as compatibility logs.
 
 This script is NOT an LLM and does NOT decide severity or execute firewall
 logic itself. It only coordinates the existing scripts.
@@ -28,7 +28,9 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+import soc_db
 
 
 # ==========================
@@ -50,20 +52,6 @@ SCRIPTS = {
     "decision_llm": PROJECT_DIR / "decision_llm_agent.py",
     "response_executor": PROJECT_DIR / "response_executor.py",
     "report_llm": PROJECT_DIR / "report_llm_agent.py",
-}
-
-# Existing pipeline files
-FILES = {
-    "zeek_events": PROJECT_DIR / "zeek_events.jsonl",
-    "graph_findings": PROJECT_DIR / "graph_findings.jsonl",
-    "alert_history": PROJECT_DIR / "alert_history.jsonl",
-    "network_graph": PROJECT_DIR / "network_graph.png",
-    "device_baselines": PROJECT_DIR / "device_baselines.json",
-    "baseline_llm_findings": PROJECT_DIR / "baseline_llm_findings.jsonl",
-    "knowledge_llm_findings": PROJECT_DIR / "knowledge_llm_findings.jsonl",
-    "decision_llm_findings": PROJECT_DIR / "decision_llm_findings.jsonl",
-    "response_actions": PROJECT_DIR / "response_actions.jsonl",
-    "report_llm_findings": PROJECT_DIR / "report_llm_findings.jsonl",
 }
 
 ZEEK_FILES_DIR = PROJECT_DIR / "zeek_files"
@@ -90,8 +78,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "max_live_iterations": 0,
 
     # Start collector.py as a background process.
-    # collector.py continuously reads zeek_files/*.log and appends zeek_events.jsonl.
+    # collector.py continuously reads zeek_files/*.log and writes SQLite raw_events.
     "run_collector": True,
+    # true = live mode with startup catch-up; false = live mode from now only.
+    # Saved SQLite collector offsets always take precedence over this setting.
+    "collector_read_existing_logs": True,
     "collector_warmup_seconds": 10,
     "stop_collector_when_manager_stops": True,
 
@@ -155,34 +146,6 @@ def append_jsonl(path: Path, record: Dict[str, Any]) -> None:
         file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def read_jsonl(path: Path) -> Iterable[Dict[str, Any]]:
-    if not path.exists():
-        return
-    with path.open("r", encoding="utf-8", errors="replace") as file:
-        for line_number, line in enumerate(file, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                parsed = json.loads(line)
-            except json.JSONDecodeError:
-                print(f"[!] Skipped invalid JSON in {path.name} at line {line_number}")
-                continue
-            if isinstance(parsed, dict):
-                yield parsed
-
-
-def jsonl_record_count(path: Path) -> int:
-    if not path.exists():
-        return 0
-    count = 0
-    with path.open("r", encoding="utf-8", errors="replace") as file:
-        for line in file:
-            if line.strip():
-                count += 1
-    return count
-
-
 def load_config() -> Dict[str, Any]:
     config = dict(DEFAULT_CONFIG)
     if CONFIG_FILE.exists():
@@ -193,21 +156,38 @@ def load_config() -> Dict[str, Any]:
 
 
 def load_state() -> Dict[str, Any]:
-    state = read_json_file(STATE_FILE)
-    if not state:
-        state = {
-            "created_at": now_utc(),
-            "processed_alert_ids": [],
-            "last_manager_run": None,
-            "last_iteration": 0,
-        }
-    if "processed_alert_ids" not in state or not isinstance(state["processed_alert_ids"], list):
-        state["processed_alert_ids"] = []
+    state = {
+        "created_at": now_utc(),
+        "last_manager_run": None,
+        "last_iteration": 0,
+        "last_run_at": None,
+        "updated_at": None,
+    }
+    with soc_db.connect_db() as connection:
+        rows = connection.execute(
+            "SELECT key, value FROM manager_state"
+        ).fetchall()
+    for row in rows:
+        state[row["key"]] = soc_db.json_loads(row["value"], row["value"])
     return state
 
 
 def save_state(state: Dict[str, Any]) -> None:
     state["updated_at"] = now_utc()
+    keys = ["last_manager_run", "last_iteration", "last_run_at", "updated_at"]
+    with soc_db.connect_db() as connection:
+        with connection:
+            for key in keys:
+                connection.execute(
+                    """
+                    INSERT INTO manager_state (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, soc_db.json_dumps(state.get(key)), state["updated_at"]),
+                )
     write_json_file(STATE_FILE, state)
 
 
@@ -249,30 +229,44 @@ def zeek_files_available() -> bool:
 # ==========================
 
 
-def current_alert_ids() -> List[str]:
-    alert_ids: List[str] = []
-    for record in read_jsonl(FILES["graph_findings"]):
-        if record.get("type") != "alert":
-            continue
-        alert_id = record.get("alert_id")
-        if alert_id:
-            alert_ids.append(str(alert_id))
-    return alert_ids
+def current_alert_count() -> int:
+    with soc_db.connect_db() as connection:
+        row = connection.execute("SELECT COUNT(*) AS count FROM alerts").fetchone()
+    return int(row["count"])
 
 
-def find_new_alert_ids(processed_alert_ids: List[str]) -> List[str]:
-    processed = set(processed_alert_ids)
-    return [alert_id for alert_id in current_alert_ids() if alert_id not in processed]
+def find_new_alert_ids() -> List[str]:
+    with soc_db.connect_db() as connection:
+        rows = connection.execute(
+            """
+            SELECT alert_id
+            FROM alerts
+            WHERE processed_by_manager = 0
+              AND is_suppressed_repeat = 0
+            ORDER BY created_at, alert_id
+            """
+        ).fetchall()
+    return [str(row["alert_id"]) for row in rows]
 
 
-def mark_alerts_processed(state: Dict[str, Any], alert_ids: List[str]) -> None:
-    existing = list(state.get("processed_alert_ids", []))
-    seen = set(existing)
-    for alert_id in alert_ids:
-        if alert_id not in seen:
-            existing.append(alert_id)
-            seen.add(alert_id)
-    state["processed_alert_ids"] = existing[-5000:]  # prevent unbounded growth
+def mark_alerts_processed(alert_ids: List[str]) -> None:
+    if not alert_ids:
+        return
+
+    placeholders = ",".join("?" for _ in alert_ids)
+    processed_at = now_utc()
+    with soc_db.connect_db() as connection:
+        with connection:
+            connection.execute(
+                f"""
+                UPDATE alerts
+                SET processed_by_manager = 1,
+                    processed_at = ?
+                WHERE processed_by_manager = 0
+                  AND alert_id IN ({placeholders})
+                """,
+                (processed_at, *alert_ids),
+            )
 
 
 # ==========================
@@ -287,15 +281,19 @@ def start_collector(config: Dict[str, Any]) -> Optional[subprocess.Popen]:
         return None
 
     command = [python_command(config), str(SCRIPTS["collector"])]
+    collector_env = child_env()
+    read_existing_logs = bool(config.get("collector_read_existing_logs", True))
+    collector_env["COLLECTOR_READ_EXISTING_LOGS"] = str(read_existing_logs).lower()
     print(f"[+] Starting collector in background: {SCRIPTS['collector'].name}")
     print(f"[+] Collector command: {' '.join(command)}")
+    print(f"[+] Collector read existing logs: {read_existing_logs}")
 
     # Inherit stdout/stderr so the user can see collector logs.
     # Use UTF-8 env to reduce Windows encoding issues.
     return subprocess.Popen(
         command,
         cwd=str(PROJECT_DIR),
-        env=child_env(),
+        env=collector_env,
     )
 
 
@@ -361,28 +359,32 @@ def run_required_step(step_name: str, config: Dict[str, Any]) -> bool:
 
 
 def output_snapshot() -> Dict[str, Any]:
+    queries = {
+        "raw_events": "SELECT COUNT(*) FROM raw_events",
+        "detector_windows": "SELECT COUNT(*) FROM detector_windows WHERE status = 'finalized'",
+        "alerts": "SELECT COUNT(*) FROM alerts",
+        "unprocessed_alerts": (
+            "SELECT COUNT(*) FROM alerts "
+            "WHERE processed_by_manager = 0 AND is_suppressed_repeat = 0"
+        ),
+        "device_baselines": "SELECT COUNT(*) FROM device_baselines",
+        "baseline_findings": "SELECT COUNT(*) FROM baseline_findings",
+        "knowledge_findings": "SELECT COUNT(*) FROM knowledge_findings",
+        "decision_findings": "SELECT COUNT(*) FROM decision_findings",
+        "response_actions": "SELECT COUNT(*) FROM response_actions",
+        "reports": "SELECT COUNT(*) FROM reports",
+    }
     snapshot: Dict[str, Any] = {}
-    for name, path in FILES.items():
-        if path.suffix == ".jsonl":
-            snapshot[name] = {
-                "exists": path.exists(),
-                "records": jsonl_record_count(path),
-            }
-        else:
-            snapshot[name] = {
-                "exists": path.exists(),
-                "size_bytes": path.stat().st_size if path.exists() else 0,
-            }
+    with soc_db.connect_db() as connection:
+        for name, query in queries.items():
+            snapshot[name] = int(connection.execute(query).fetchone()[0])
     return snapshot
 
 
 def print_snapshot(snapshot: Dict[str, Any]) -> None:
-    print("[+] Output snapshot:")
-    for name, info in snapshot.items():
-        if "records" in info:
-            print(f"    - {name}: exists={info['exists']} | records={info['records']}")
-        else:
-            print(f"    - {name}: exists={info['exists']} | size_bytes={info['size_bytes']}")
+    print("[+] SQLite snapshot:")
+    for name, count in snapshot.items():
+        print(f"    - {name}: {count}")
 
 
 # ==========================
@@ -410,27 +412,16 @@ def run_analysis_iteration(config: Dict[str, Any], state: Dict[str, Any], iterat
         "success": True,
     }
 
-    # Detector needs zeek_events.jsonl. If collector is still warming up, skip this cycle.
-    if not FILES["zeek_events"].exists() or jsonl_record_count(FILES["zeek_events"]) == 0:
-        print("[!] zeek_events.jsonl is missing or empty. Waiting for collector data; skipping this analysis cycle.")
-        iteration_log["success"] = False
-        iteration_log["reason"] = "missing_or_empty_zeek_events"
-        iteration_log["snapshot"] = output_snapshot()
-        iteration_log["finished_at"] = now_utc()
-        append_jsonl(RUN_LOG_FILE, iteration_log)
-        print_snapshot(iteration_log["snapshot"])
-        return iteration_log
-
     if bool(config.get("run_detector", True)):
         ok = run_required_step("detector", config)
         iteration_log["steps"].append({"name": "detector", "success": ok})
         if not ok:
             iteration_log["success"] = False
 
-    new_alert_ids = find_new_alert_ids(list(state.get("processed_alert_ids", [])))
+    new_alert_ids = find_new_alert_ids()
     iteration_log["new_alert_ids"] = new_alert_ids
 
-    print(f"[+] Alerts in current detector output: {len(current_alert_ids())}")
+    print(f"[+] Alerts in SQLite: {current_alert_count()}")
     print(f"[+] New unprocessed alerts: {len(new_alert_ids)}")
     if new_alert_ids:
         for alert_id in new_alert_ids:
@@ -445,9 +436,10 @@ def run_analysis_iteration(config: Dict[str, Any], state: Dict[str, Any], iterat
 
     no_new_alerts = len(new_alert_ids) == 0
     if no_new_alerts and bool(config.get("skip_ai_when_no_new_alerts", True)):
-        print("[+] No new alerts. Skipping LLM agents, executor, and report writer for this cycle.")
-        iteration_log["skipped_ai_reason"] = "no_new_alerts"
+        print("[+] No new unprocessed SQLite alerts. Skipping AI agents, executor, and report writer.")
+        iteration_log["skipped_ai_reason"] = "no_new_unprocessed_sqlite_alerts"
     else:
+        downstream_success = bool(iteration_log["success"])
         ordered_ai_steps = [
             ("baseline_llm", "run_baseline_llm"),
             ("knowledge_llm", "run_knowledge_llm"),
@@ -462,10 +454,15 @@ def run_analysis_iteration(config: Dict[str, Any], state: Dict[str, Any], iterat
                 iteration_log["steps"].append({"name": step_name, "success": ok})
                 if not ok:
                     iteration_log["success"] = False
+                    downstream_success = False
 
-        # Mark alerts processed after downstream stages were attempted.
-        mark_alerts_processed(state, new_alert_ids)
-        save_state(state)
+        if new_alert_ids and downstream_success:
+            mark_alerts_processed(new_alert_ids)
+            iteration_log["alerts_marked_processed"] = len(new_alert_ids)
+            print(f"[+] Marked {len(new_alert_ids)} SQLite alert(s) as processed")
+        elif new_alert_ids:
+            iteration_log["alerts_marked_processed"] = 0
+            print("[!] Downstream processing was not fully successful; alerts remain unprocessed")
 
     state["last_manager_run"] = run_id
     state["last_iteration"] = iteration
@@ -492,6 +489,8 @@ def run_analysis_iteration(config: Dict[str, Any], state: Dict[str, Any], iterat
 
 
 def main() -> None:
+    soc_db.init_db()
+    print("[+] SQLite database initialized")
     config = load_config()
     state = load_state()
 

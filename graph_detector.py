@@ -1,10 +1,12 @@
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, List, Optional
 
 import networkx as nx
 import matplotlib.pyplot as plt
+
+from soc_db import connect_db, init_db, json_dumps, json_loads, utc_now_iso
 
 
 # ==========================
@@ -13,7 +15,6 @@ import matplotlib.pyplot as plt
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
-INPUT_FILE = PROJECT_DIR / "zeek_events.jsonl"
 OUTPUT_FILE = PROJECT_DIR / "graph_findings.jsonl"
 ALERT_HISTORY_FILE = PROJECT_DIR / "alert_history.jsonl"
 GRAPH_IMAGE_FILE = PROJECT_DIR / "network_graph.png"
@@ -202,31 +203,95 @@ def is_local_dns_edge(target: str, edge_data: Dict[str, Any]) -> bool:
 
 
 # ==========================
-# READ JSONL EVENTS
+# READ SQLITE EVENTS
 # ==========================
 
-def read_jsonl(file_path: Path) -> Generator[Dict[str, Any], None, None]:
-    """
-    Reads zeek_events.jsonl line by line.
+def get_latest_safe_event_ts(connection: Any) -> Optional[float]:
+    row = connection.execute(
+        """
+        SELECT max_event_ts_ingested
+        FROM collector_checkpoints
+        WHERE all_logs_caught_up = 1
+          AND writer_queue_empty = 1
+          AND max_event_ts_ingested IS NOT NULL
+        ORDER BY id DESC
+        LIMIT 1
+        """
+    ).fetchone()
+    return float(row["max_event_ts_ingested"]) if row is not None else None
 
-    JSONL means each line is one JSON object.
-    """
 
-    if not file_path.exists():
-        print(f"[!] Input file not found: {file_path}")
-        return
+def find_unfinalized_windows(connection: Any) -> List[Dict[str, Any]]:
+    rows = connection.execute(
+        """
+        WITH event_windows AS (
+            SELECT DISTINCT
+                CAST(ts / ? AS INTEGER) * ? AS window_start_ts
+            FROM raw_events
+            WHERE ts IS NOT NULL
+        )
+        SELECT event_windows.window_start_ts
+        FROM event_windows
+        LEFT JOIN detector_windows
+          ON detector_windows.window_id = (
+              CAST(event_windows.window_start_ts AS INTEGER)
+              || '-'
+              || CAST(event_windows.window_start_ts + ? AS INTEGER)
+          )
+        WHERE detector_windows.window_id IS NULL
+           OR detector_windows.status != 'finalized'
+        ORDER BY event_windows.window_start_ts
+        """,
+        (WINDOW_STEP_SECONDS, WINDOW_STEP_SECONDS, WINDOW_SIZE_SECONDS),
+    ).fetchall()
 
-    with file_path.open("r", encoding="utf-8", errors="replace") as file:
-        for line in file:
-            line = line.strip()
+    windows = []
+    for row in rows:
+        window_start = float(row["window_start_ts"])
+        window_end = window_start + WINDOW_SIZE_SECONDS
+        windows.append({
+            "window_id": f"{int(window_start)}-{int(window_end)}",
+            "window_start_ts": window_start,
+            "window_end_ts": window_end,
+        })
+    return windows
 
-            if not line:
-                continue
 
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                print("[!] Skipped invalid JSON line")
+def load_database_window_events(
+    connection: Any,
+    window_start_ts: float,
+    window_end_ts: float,
+) -> List[Dict[str, Any]]:
+    rows = connection.execute(
+        """
+        SELECT event_json
+        FROM raw_events
+        WHERE ts >= ? AND ts < ?
+        ORDER BY ts, id
+        """,
+        (window_start_ts, window_end_ts),
+    ).fetchall()
+
+    events = []
+    for row in rows:
+        event = json_loads(row["event_json"])
+        if isinstance(event, dict):
+            events.append(event)
+        else:
+            print("[!] Skipped invalid event_json row in raw_events")
+    return events
+
+
+def load_database_alert_history(connection: Any) -> List[Dict[str, Any]]:
+    history = []
+    rows = connection.execute(
+        "SELECT alert_json FROM alerts ORDER BY created_at"
+    ).fetchall()
+    for row in rows:
+        alert = json_loads(row["alert_json"])
+        if isinstance(alert, dict):
+            history.append(compact_alert_record(alert))
+    return history
 
 
 def get_event_ts(event: Dict[str, Any]) -> Optional[float]:
@@ -1308,41 +1373,19 @@ def save_alert_history(
     reference_ts: Optional[float] = None,
 ) -> None:
     """
-    Persists alert history.
+    Appends alerts produced by this incremental run without rewriting history.
 
-    Two different kinds of records go in here and they are treated differently:
-
-    - new_records: alerts produced by THIS run. Always kept in full. If the
-      detector printed 3 alerts, 3 alerts land in the history. This is the
-      invariant that matters for an offline capture that may span several days.
-
-    - prior_history: alerts carried over from earlier runs. These are trimmed
-      to the last ALERT_HISTORY_HOURS so the file does not grow without bound
-      when the detector is run repeatedly. The trim is measured from the newest
-      record we actually have (alert-relative), NOT from the end of the packet
-      capture, so a long benign tail can no longer wipe real alerts.
+    The existing parameters are retained so the detector's call site and alert
+    construction behavior stay unchanged.
     """
 
-    combined = prior_history + new_records
-
-    if reference_ts is None:
-        reference_ts = max(
-            (record.get("window_end_ts", 0) for record in combined),
-            default=0,
-        )
-
-    # Only the carried-over history is aged out; this run's alerts are kept as-is.
-    kept_prior = filter_recent_history(prior_history, reference_ts, hours=ALERT_HISTORY_HOURS)
-
-    # new_records are added last so they win any alert_id collision with old copies.
-    deduplicated: Dict[str, Dict[str, Any]] = {}
-    for record in kept_prior + new_records:
-        deduplicated[record["alert_id"]] = record
+    if not new_records:
+        return
 
     ALERT_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
 
-    with ALERT_HISTORY_FILE.open("w", encoding="utf-8") as file:
-        for record in sorted(deduplicated.values(), key=lambda item: item.get("window_end_ts", 0)):
+    with ALERT_HISTORY_FILE.open("a", encoding="utf-8") as file:
+        for record in new_records:
             file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
@@ -1502,6 +1545,7 @@ def save_results(
     window_summaries: List[Dict[str, Any]],
     aggregate_graph: nx.DiGraph,
     suppressed_count: int = 0,
+    latest_safe_event_ts: Optional[float] = None,
 ) -> None:
     """
     Saves:
@@ -1515,11 +1559,11 @@ def save_results(
 
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
 
-    with OUTPUT_FILE.open("w", encoding="utf-8") as output:
+    with OUTPUT_FILE.open("a", encoding="utf-8") as output:
         output.write(json.dumps({
             "type": "detector_run_summary",
             "detector": "networkx_graph_detector_v2_windowed_edge_aware",
-            "input_file": str(INPUT_FILE),
+            "input_source": "sqlite:raw_events",
             "output_file": str(OUTPUT_FILE),
             "alert_history_file": str(ALERT_HISTORY_FILE),
             "window_size_seconds": WINDOW_SIZE_SECONDS,
@@ -1528,6 +1572,7 @@ def save_results(
             "total_windows": len(window_summaries),
             "total_alerts": len(findings),
             "suppressed_repeat_alerts": suppressed_count,
+            "latest_safe_event_ts": latest_safe_event_ts,
             "noise_control": {
                 "min_priority_score_to_alert": MIN_PRIORITY_SCORE_TO_ALERT,
                 "suppress_repeat_seconds": SUPPRESS_REPEAT_SECONDS,
@@ -1559,7 +1604,7 @@ def save_results(
 
 def main() -> None:
     print("[+] Starting NetworkX graph detector v2")
-    print(f"[+] Reading events from: {INPUT_FILE}")
+    print("[+] Reading events from SQLite raw_events")
     print(f"[+] Writing findings to: {OUTPUT_FILE}")
     print(f"[+] Alert history file: {ALERT_HISTORY_FILE}")
     print(f"[+] Window size: {WINDOW_SIZE_SECONDS} seconds")
@@ -1569,35 +1614,62 @@ def main() -> None:
     print(f"[+] Repeat suppression window: {SUPPRESS_REPEAT_SECONDS} seconds")
     print()
 
-    events = list(read_jsonl(INPUT_FILE))
+    init_db()
+    connection = connect_db()
+    latest_safe_event_ts = get_latest_safe_event_ts(connection)
+    candidate_windows = find_unfinalized_windows(connection)
 
-    if not events:
-        print("[!] No events found. Nothing to analyze.")
+    if not candidate_windows:
+        print("[+] No new database events to process.")
+        save_results([], [], nx.DiGraph(), latest_safe_event_ts=latest_safe_event_ts)
+        connection.close()
         return
 
-    windows = group_events_into_windows(events)
-
-    if not windows:
-        print("[!] No timestamped events found. Cannot build time windows.")
+    safe_windows = [
+        window for window in candidate_windows
+        if latest_safe_event_ts is not None
+        and window["window_end_ts"] <= latest_safe_event_ts
+    ]
+    if not safe_windows:
+        print("[+] No safe unfinalized windows ready to process.")
+        save_results([], [], nx.DiGraph(), latest_safe_event_ts=latest_safe_event_ts)
+        connection.close()
         return
 
-    aggregate_graph = build_communication_graph(events)
-    visualize_graph(aggregate_graph)
+    print(f"[+] Latest safe event timestamp: {latest_safe_event_ts}")
+    print(f"[+] Processing {len(safe_windows)} safe unfinalized windows")
 
-    existing_history = load_alert_history()
+    existing_history = load_database_alert_history(connection)
     new_history_records: List[Dict[str, Any]] = []
     findings: List[Dict[str, Any]] = []
     window_summaries: List[Dict[str, Any]] = []
+    processed_events: List[Dict[str, Any]] = []
 
-    # Repeat suppression state, seeded from previous runs.
+    # Repeat suppression state is seeded from SQLite alerts.
     last_emitted = build_suppression_state(existing_history)
     repeat_counts: Dict[str, int] = {}
     suppressed_count = 0
 
-    for window_info in windows:
+    for candidate in safe_windows:
+        window_events = load_database_window_events(
+            connection,
+            candidate["window_start_ts"],
+            candidate["window_end_ts"],
+        )
+        window_info = {
+            **candidate,
+            "window_start": datetime_from_ts(candidate["window_start_ts"]),
+            "window_end": datetime_from_ts(candidate["window_end_ts"]),
+            "window_size_seconds": WINDOW_SIZE_SECONDS,
+            "window_step_seconds": WINDOW_STEP_SECONDS,
+            "is_overlapping": False,
+            "events": window_events,
+            "event_count": len(window_events),
+        }
+        processed_events.extend(window_events)
         graph = build_communication_graph(window_info["events"])
 
-        window_alert_count = 0
+        candidate_alerts: List[Dict[str, Any]] = []
         window_suppressed_count = 0
 
         for node in graph.nodes():
@@ -1628,10 +1700,81 @@ def main() -> None:
 
             last_emitted[signature] = window_end_ts
 
-            findings.append(alert)
-            new_history_records.append(compact_alert_record(alert))
-            window_alert_count += 1
+            candidate_alerts.append(alert)
 
+        window_summary = {
+            "window_id": window_info["window_id"],
+            "window_start_ts": window_info["window_start_ts"],
+            "window_end_ts": window_info["window_end_ts"],
+            "window_start": window_info["window_start"],
+            "window_end": window_info["window_end"],
+            "event_count": window_info["event_count"],
+            "total_nodes": graph.number_of_nodes(),
+            "total_edges": graph.number_of_edges(),
+            "alert_count": 0,
+            "suppressed_repeat_count": window_suppressed_count,
+        }
+
+        inserted_alerts: List[Dict[str, Any]] = []
+        with connection:
+            for alert in candidate_alerts:
+                cursor = connection.execute(
+                    """
+                    INSERT OR IGNORE INTO alerts (
+                        alert_id, window_id, node, priority_score,
+                        is_suppressed_repeat, alert_json, created_at
+                    ) VALUES (?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (
+                        alert["alert_id"],
+                        window_info["window_id"],
+                        alert["node"],
+                        alert["priority_score"],
+                        json_dumps(alert),
+                        utc_now_iso(),
+                    ),
+                )
+                if cursor.rowcount == 1:
+                    inserted_alerts.append(alert)
+                else:
+                    suppressed_count += 1
+                    window_suppressed_count += 1
+
+            window_summary["alert_count"] = len(inserted_alerts)
+            window_summary["suppressed_repeat_count"] = window_suppressed_count
+            connection.execute(
+                """
+                INSERT INTO detector_windows (
+                    window_id, window_start_ts, window_end_ts, status,
+                    finalized_at, event_count, alert_count,
+                    suppressed_repeat_count, summary_json
+                ) VALUES (?, ?, ?, 'finalized', ?, ?, ?, ?, ?)
+                ON CONFLICT(window_id) DO UPDATE SET
+                    status = 'finalized',
+                    finalized_at = excluded.finalized_at,
+                    event_count = excluded.event_count,
+                    alert_count = excluded.alert_count,
+                    suppressed_repeat_count = excluded.suppressed_repeat_count,
+                    summary_json = excluded.summary_json
+                WHERE detector_windows.status != 'finalized'
+                """,
+                (
+                    window_info["window_id"],
+                    window_info["window_start_ts"],
+                    window_info["window_end_ts"],
+                    utc_now_iso(),
+                    window_info["event_count"],
+                    len(inserted_alerts),
+                    window_suppressed_count,
+                    json_dumps(window_summary),
+                ),
+            )
+
+        findings.extend(inserted_alerts)
+        new_history_records.extend(compact_alert_record(alert) for alert in inserted_alerts)
+        window_summaries.append(window_summary)
+
+        for alert in inserted_alerts:
             print("=" * 60)
             print(f"Alert: {alert['alert_id']}")
             print(f"Node: {alert['node']}")
@@ -1643,19 +1786,18 @@ def main() -> None:
             for trigger in alert["triggers"]:
                 print(f" - {trigger['id']}: {trigger['description']}")
 
-        window_summaries.append({
-            "window_id": window_info["window_id"],
-            "window_start": window_info["window_start"],
-            "window_end": window_info["window_end"],
-            "event_count": window_info["event_count"],
-            "total_nodes": graph.number_of_nodes(),
-            "total_edges": graph.number_of_edges(),
-            "alert_count": window_alert_count,
-            "suppressed_repeat_count": window_suppressed_count,
-        })
+    aggregate_graph = build_communication_graph(processed_events)
+    visualize_graph(aggregate_graph)
 
     save_alert_history(existing_history, new_history_records)
-    save_results(findings, window_summaries, aggregate_graph, suppressed_count)
+    save_results(
+        findings,
+        window_summaries,
+        aggregate_graph,
+        suppressed_count,
+        latest_safe_event_ts,
+    )
+    connection.close()
 
     print()
     print("[+] Detection finished")

@@ -2,11 +2,9 @@
 Decision LLM Agent for an Agentic SOC project.
 
 What it does:
-- Reads current detector alerts from graph_findings.jsonl
-- Reads Baseline Agent results from baseline_llm_findings.jsonl
-- Reads Knowledge Agent results from knowledge_llm_findings.jsonl
-- Reads compact alert history from alert_history.jsonl for recent correlation context
-- Produces the final analyst-facing decision in decision_llm_findings.jsonl
+- Reads alerts, Baseline Agent results, Knowledge Agent results, and history from SQLite
+- Produces the final analyst-facing decision in SQLite
+- Keeps decision_llm_findings.jsonl as a compatibility export
 
 Important:
 - This script does NOT execute response actions.
@@ -34,9 +32,11 @@ import os
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from soc_db import connect_db, init_db, json_dumps, json_loads, utc_now_iso
 
 
 # ==========================
@@ -45,10 +45,6 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
-GRAPH_FINDINGS_FILE = PROJECT_DIR / "graph_findings.jsonl"
-ALERT_HISTORY_FILE = PROJECT_DIR / "alert_history.jsonl"
-BASELINE_LLM_FINDINGS_FILE = PROJECT_DIR / "baseline_llm_findings.jsonl"
-KNOWLEDGE_LLM_FINDINGS_FILE = PROJECT_DIR / "knowledge_llm_findings.jsonl"
 OUTPUT_FILE = PROJECT_DIR / "decision_llm_findings.jsonl"
 CONFIG_FILE = PROJECT_DIR / "llm_config.json"
 
@@ -100,22 +96,6 @@ def read_json_file(path: Path) -> Dict[str, Any]:
 
     with path.open("r", encoding="utf-8", errors="replace") as file:
         return json.load(file)
-
-
-def read_jsonl(path: Path) -> Iterable[Dict[str, Any]]:
-    if not path.exists():
-        print(f"[!] File not found: {path}")
-        return
-
-    with path.open("r", encoding="utf-8", errors="replace") as file:
-        for line_number, line in enumerate(file, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                print(f"[!] Skipped invalid JSON in {path.name} at line {line_number}")
 
 
 def write_jsonl(path: Path, records: Iterable[Dict[str, Any]], overwrite: bool = True) -> None:
@@ -195,46 +175,99 @@ def load_config() -> Dict[str, Any]:
 
 
 # ==========================
-# INPUT LOADING
+# SQLITE INPUT LOADING
 # ==========================
 
-def load_current_alerts(graph_findings_file: Path, limit: int) -> List[Dict[str, Any]]:
-    alerts = []
+def load_pending_decision_inputs(
+    connection: Any,
+    limit: int,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    rows = connection.execute(
+        """
+        SELECT
+            alerts.alert_json,
+            alerts.created_at AS alert_created_at,
+            baseline_findings.finding_json AS baseline_finding_json,
+            knowledge_findings.finding_json AS knowledge_finding_json,
+            decision_findings.alert_id AS existing_decision_id
+        FROM alerts
+        LEFT JOIN baseline_findings ON baseline_findings.alert_id = alerts.alert_id
+        LEFT JOIN knowledge_findings ON knowledge_findings.alert_id = alerts.alert_id
+        LEFT JOIN decision_findings ON decision_findings.alert_id = alerts.alert_id
+        ORDER BY alerts.created_at, alerts.alert_id
+        """
+    ).fetchall()
 
-    for record in read_jsonl(graph_findings_file):
-        if record.get("type") != "alert":
+    pending_inputs = []
+    skipped_existing = 0
+    for row in rows:
+        if row["existing_decision_id"] is not None:
+            skipped_existing += 1
             continue
 
-        if record.get("is_alert") is False:
+        alert = json_loads(row["alert_json"])
+        if not isinstance(alert, dict):
+            print("[!] Skipped alert with invalid alert_json in SQLite")
+            continue
+        if alert.get("is_alert") is False:
             continue
 
-        alerts.append(record)
+        if limit <= 0 or len(pending_inputs) < limit:
+            alert["_database_created_at"] = row["alert_created_at"]
+            baseline_finding = json_loads(row["baseline_finding_json"])
+            knowledge_finding = json_loads(row["knowledge_finding_json"])
+            pending_inputs.append({
+                "alert": alert,
+                "baseline_finding": baseline_finding if isinstance(baseline_finding, dict) else None,
+                "knowledge_finding": knowledge_finding if isinstance(knowledge_finding, dict) else None,
+            })
 
-        if limit > 0 and len(alerts) >= limit:
-            break
-
-    return alerts
+    return pending_inputs, len(rows), skipped_existing
 
 
-def load_findings_by_alert_id(path: Path, expected_type: str) -> Dict[str, Dict[str, Any]]:
-    findings: Dict[str, Dict[str, Any]] = {}
-
-    for record in read_jsonl(path):
-        if record.get("type") != expected_type:
+def load_database_alert_history(connection: Any) -> List[Dict[str, Any]]:
+    history = []
+    rows = connection.execute(
+        "SELECT alert_json, created_at FROM alerts ORDER BY created_at, alert_id"
+    ).fetchall()
+    for row in rows:
+        alert = json_loads(row["alert_json"])
+        if not isinstance(alert, dict):
             continue
 
-        alert_id = record.get("input_alert_id") or record.get("alert_id")
-        if not alert_id:
-            continue
+        window = alert.get("window", {})
+        triggers = alert.get("triggers", [])
+        history.append({
+            "alert_id": alert.get("alert_id"),
+            "node": alert.get("node"),
+            "window_id": window.get("window_id"),
+            "window_start": window.get("window_start"),
+            "window_end": window.get("window_end"),
+            "window_start_ts": window.get("window_start_ts"),
+            "window_end_ts": window.get("window_end_ts"),
+            "created_at": row["created_at"],
+            "priority_score": alert.get("priority_score"),
+            "trigger_ids": [trigger.get("id") for trigger in triggers if trigger.get("id")],
+            "trigger_categories": sorted({
+                trigger.get("category") for trigger in triggers if trigger.get("category")
+            }),
+            "repeat_signature": alert.get("repeat_signature"),
+            "graph_metrics": alert.get("graph_metrics", {}),
+            "behavior_features": alert.get("behavior_features", {}),
+        })
+    return history
 
-        # If the file has multiple results for the same alert, keep the last one read.
-        findings[alert_id] = record
 
-    return findings
-
-
-def load_alert_history(path: Path) -> List[Dict[str, Any]]:
-    return list(read_jsonl(path) or [])
+def load_all_database_decisions(connection: Any) -> List[Dict[str, Any]]:
+    decisions = []
+    rows = connection.execute(
+        "SELECT decision_json FROM decision_findings ORDER BY id"
+    ).fetchall()
+    for row in rows:
+        decision = json_loads(row["decision_json"])
+        if isinstance(decision, dict):
+            decisions.append(decision)
+    return decisions
 
 
 # ==========================
@@ -270,6 +303,18 @@ def get_trigger_ids_from_history(record: Dict[str, Any]) -> Set[str]:
     return set(str(item) for item in record.get("trigger_ids", []) if item)
 
 
+def get_trigger_categories_from_alert(alert: Dict[str, Any]) -> Set[str]:
+    return {
+        str(trigger.get("category"))
+        for trigger in alert.get("triggers", [])
+        if trigger.get("category")
+    }
+
+
+def get_trigger_categories_from_history(record: Dict[str, Any]) -> Set[str]:
+    return set(str(item) for item in record.get("trigger_categories", []) if item)
+
+
 def filter_related_history(
     history: List[Dict[str, Any]],
     current_alert: Dict[str, Any],
@@ -280,35 +325,60 @@ def filter_related_history(
     current_node = current_alert.get("node")
     current_ts = get_alert_window_end_ts(current_alert)
     current_triggers = get_trigger_ids_from_alert(current_alert)
+    current_categories = get_trigger_categories_from_alert(current_alert)
     current_repeat_signature = current_alert.get("repeat_signature")
-
-    if current_ts is None:
-        return []
-
-    cutoff = current_ts - (hours * 3600)
+    current_created_at = current_alert.get("_database_created_at")
+    cutoff = current_ts - (hours * 3600) if current_ts is not None else None
+    current_created_dt = None
+    if current_created_at:
+        try:
+            current_created_dt = datetime.fromisoformat(str(current_created_at))
+        except ValueError:
+            pass
     related = []
 
     for record in history:
         if record.get("alert_id") == current_alert_id:
             continue
 
-        record_ts = record.get("window_end_ts")
-        if record_ts is None:
-            continue
-
+        record_ts_float = None
         try:
-            record_ts_float = float(record_ts)
+            if record.get("window_end_ts") is not None:
+                record_ts_float = float(record["window_end_ts"])
         except (TypeError, ValueError):
-            continue
+            pass
 
-        if not (cutoff <= record_ts_float <= current_ts):
+        earlier_window = bool(
+            current_ts is not None
+            and record_ts_float is not None
+            and record_ts_float < current_ts
+            and cutoff is not None
+            and record_ts_float >= cutoff
+        )
+        record_created_dt = None
+        if record.get("created_at"):
+            try:
+                record_created_dt = datetime.fromisoformat(str(record["created_at"]))
+            except ValueError:
+                pass
+        earlier_created = bool(
+            current_created_dt is not None
+            and record_created_dt is not None
+            and current_created_dt - timedelta(hours=hours)
+            <= record_created_dt
+            < current_created_dt
+        )
+        if not earlier_window and not earlier_created:
             continue
 
         same_node = current_node is not None and record.get("node") == current_node
         shared_trigger = bool(current_triggers.intersection(get_trigger_ids_from_history(record)))
+        shared_category = bool(
+            current_categories.intersection(get_trigger_categories_from_history(record))
+        )
         same_signature = bool(current_repeat_signature and record.get("repeat_signature") == current_repeat_signature)
 
-        if same_node or shared_trigger or same_signature:
+        if same_node or shared_trigger or shared_category or same_signature:
             related.append(record)
 
     related.sort(key=lambda item: item.get("window_end_ts", 0), reverse=True)
@@ -1277,32 +1347,43 @@ def main() -> None:
 
     print("[+] Starting Decision LLM Agent")
     print(f"[+] Project folder: {PROJECT_DIR}")
-    print(f"[+] Reading alerts from: {GRAPH_FINDINGS_FILE}")
-    print(f"[+] Reading baseline findings from: {BASELINE_LLM_FINDINGS_FILE}")
-    print(f"[+] Reading knowledge findings from: {KNOWLEDGE_LLM_FINDINGS_FILE}")
-    print(f"[+] Reading alert history from: {ALERT_HISTORY_FILE}")
-    print(f"[+] Writing results to: {OUTPUT_FILE}")
+    print("[+] Reading alerts and agent findings from SQLite")
+    print("[+] Reading related alert history from SQLite")
+    print(f"[+] Compatibility JSONL export: {OUTPUT_FILE}")
     print(f"[+] LLM provider: {config['llm_provider']}")
     print(f"[+] LLM model: {config.get('llm_model') or 'mock'}")
     print()
 
-    alerts = load_current_alerts(GRAPH_FINDINGS_FILE, config["max_alerts_to_analyze"])
-    baseline_findings = load_findings_by_alert_id(BASELINE_LLM_FINDINGS_FILE, "baseline_llm_finding")
-    knowledge_findings = load_findings_by_alert_id(KNOWLEDGE_LLM_FINDINGS_FILE, "knowledge_llm_finding")
-    alert_history = load_alert_history(ALERT_HISTORY_FILE)
+    init_db()
+    connection = connect_db()
+    pending_inputs, alerts_read, skipped_existing = load_pending_decision_inputs(
+        connection,
+        config["max_alerts_to_analyze"],
+    )
+    alert_history = load_database_alert_history(connection)
 
-    if not alerts:
-        print("[!] No alert records found in graph_findings.jsonl. Nothing to analyze.")
-        return
+    inserted_results = []
+    skipped_missing_findings = 0
+    alerts_analyzed = 0
 
-    results = []
-
-    for index, alert in enumerate(alerts, start=1):
+    for index, decision_input in enumerate(pending_inputs, start=1):
+        alert = decision_input["alert"]
         alert_id = alert.get("alert_id")
         node = alert.get("node")
 
-        baseline_finding = baseline_findings.get(alert_id)
-        knowledge_finding = knowledge_findings.get(alert_id)
+        baseline_finding = decision_input["baseline_finding"]
+        knowledge_finding = decision_input["knowledge_finding"]
+
+        if baseline_finding is None or knowledge_finding is None:
+            missing = []
+            if baseline_finding is None:
+                missing.append("baseline finding")
+            if knowledge_finding is None:
+                missing.append("knowledge finding")
+            print(f"[!] Skipping {alert_id}: missing {' and '.join(missing)}")
+            skipped_missing_findings += 1
+            continue
+
         related_history = filter_related_history(
             alert_history,
             alert,
@@ -1310,24 +1391,65 @@ def main() -> None:
             max_records=config["max_related_history_records"],
         )
 
-        print(f"[+] Deciding alert {index}/{len(alerts)}: {alert_id} | node={node}")
+        print(f"[+] Deciding alert {index}/{len(pending_inputs)}: {alert_id} | node={node}")
         print(f"    baseline_finding_available={baseline_finding is not None}")
         print(f"    knowledge_finding_available={knowledge_finding is not None}")
         print(f"    related_history_count={len(related_history)}")
 
         result = analyze_one_alert(alert, baseline_finding, knowledge_finding, related_history, config)
-        results.append(result)
+        alerts_analyzed += 1
+        decision = result.get("decision", {})
+        with connection:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO decision_findings (
+                    alert_id, node, final_verdict, severity, confidence,
+                    decision_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    alert_id,
+                    node,
+                    decision.get("final_verdict"),
+                    decision.get("severity"),
+                    decision.get("confidence"),
+                    json_dumps(result),
+                    result.get("created_at") or utc_now_iso(),
+                ),
+            )
+        if cursor.rowcount == 1:
+            inserted_results.append(result)
 
         # Small delay to be gentle with remote APIs.
         if config["llm_provider"] != "mock":
             time.sleep(0.2)
 
-    write_jsonl(OUTPUT_FILE, results, overwrite=config["overwrite_output_file"])
+    export_written = False
+    if inserted_results:
+        if config["overwrite_output_file"]:
+            export_records = load_all_database_decisions(connection)
+        else:
+            export_records = inserted_results
+        write_jsonl(
+            OUTPUT_FILE,
+            export_records,
+            overwrite=config["overwrite_output_file"],
+        )
+        export_written = True
+
+    connection.close()
 
     print()
     print("[+] Decision LLM analysis finished")
-    print(f"[+] Records written: {len(results)}")
-    print(f"[+] Output file: {OUTPUT_FILE}")
+    print(f"[+] Alerts read: {alerts_read}")
+    print(f"[+] Alerts skipped because decision already exists: {skipped_existing}")
+    print(f"[+] Alerts skipped because baseline/knowledge finding missing: {skipped_missing_findings}")
+    print(f"[+] Alerts analyzed: {alerts_analyzed}")
+    print(f"[+] Decisions inserted into SQLite: {len(inserted_results)}")
+    if export_written:
+        print(f"[+] JSONL export written to: {OUTPUT_FILE}")
+    else:
+        print("[+] No new JSONL export records were needed")
 
 
 if __name__ == "__main__":
