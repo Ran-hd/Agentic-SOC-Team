@@ -254,3 +254,13 @@ Legacy collector/detector state exports are also ignored because SQLite now owns
 9. The executor records a `report_only` action in dry-run mode.
 10. The Report Agent creates a Markdown report and notification.
 11. Rerun the manager to demonstrate that no events, alerts, findings, actions, or reports are duplicated.
+## Web UI
+
+The first local web interface provides SQLite-backed dashboards, incident drill-down, safe predefined pipeline controls, masked configuration editing, statistics, reports, and a presentation-oriented demo view.
+
+```bash
+cd web_ui
+python app.py
+```
+
+Then open `http://127.0.0.1:5000`. Install Flask first with `pip install flask` if it is not already available. The UI reads the existing `soc_events.db` and does not change backend detection, baseline, agent, response, or reporting logic.

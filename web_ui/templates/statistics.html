@@ -1,0 +1,27 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<section class="chart-grid">
+  {% for key,title in [('events_by_log','Events by Zeek log'),('alerts_over_time','Alerts over time'),('severity','Decision severity'),('verdict','Final verdicts'),('baseline','Baseline maturity'),('actions','Response action types'),('sources','Top source IPs'),('destinations','Top destination IPs'),('reports','Reports over time'),('triggers','Top alert triggers'),('domains','Top DNS domains')] %}
+  <article class="panel chart-panel">
+    <h2>{{ title }}</h2>
+    <canvas id="chart-{{ key }}"></canvas>
+  </article>
+  {% endfor %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  {% for key, data in charts.items() %}
+  socChart(
+    'chart-{{ key }}',
+    {{ data["labels"]|tojson }},
+    {{ data["values"]|tojson }},
+    '{{ key|replace('_', ' ')|title }}',
+    undefined,
+    {{ 'true' if key in ['severity', 'verdict', 'baseline', 'actions'] else 'false' }}
+  );
+  {% endfor %}
+</script>
+{% endblock %}
