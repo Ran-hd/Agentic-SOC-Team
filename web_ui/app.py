@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -39,9 +40,13 @@ REPORTS_DIR = PROJECT_DIR / "reports"
 NOTIFICATIONS_DIR = PROJECT_DIR / "notifications"
 NETWORK_GRAPH_FILE = PROJECT_DIR / "network_graph.png"
 ZEEK_DIR = PROJECT_DIR / "zeek_files"
+LOGS_DIR = WEB_DIR / "logs"
+UI_STATE_FILE = WEB_DIR / "ui_state.json"
+DETECTOR_CONFIG = PROJECT_DIR / "detector_config.json"
 
 CONFIG_FILES = {
     "manager": MANAGER_CONFIG,
+    "detector": DETECTOR_CONFIG,
     "llm": PROJECT_DIR / "llm_config.json",
     "executor": PROJECT_DIR / "executor_config.json",
     "report": PROJECT_DIR / "report_llm_config.json",
@@ -57,14 +62,22 @@ SCRIPT_ACTIONS = {
     ],
     "executor": [PROJECT_DIR / "response_executor.py"],
     "report": [PROJECT_DIR / "report_llm_agent.py"],
+    "analysis_cycle": [
+        PROJECT_DIR / "graph_detector.py", PROJECT_DIR / "baseline_builder.py",
+        PROJECT_DIR / "baseline_llm_agent.py", PROJECT_DIR / "knowledge_llm_agent.py",
+        PROJECT_DIR / "decision_llm_agent.py", PROJECT_DIR / "response_executor.py",
+        PROJECT_DIR / "report_llm_agent.py",
+    ],
 }
 
 REQUIRED_ZEEK_LOGS = ["conn.log", "dns.log", "ssl.log", "http.log", "files.log"]
-SECRET_KEYS = {"llm_api_key", "opnsense_api_key", "opnsense_api_secret", "smtp_password", "smtp_username"}
+SECRET_KEYS = {"llm_api_key", "opnsense_api_key", "opnsense_api_secret", "smtp_password", "gmail_app_password"}
 MASK = "********"
 
 _manager_lock = threading.Lock()
 _manager_process: Optional[subprocess.Popen] = None
+_manager_log_handle: Optional[Any] = None
+_manager_log_path: Optional[Path] = None
 _jobs_lock = threading.Lock()
 _jobs: Dict[str, Dict[str, Any]] = {}
 
@@ -115,6 +128,95 @@ def write_json_file(path: Path, data: Dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def form_bool(name: str) -> bool:
+    return request.form.get(name) == "on"
+
+
+def form_int(name: str, default: int) -> int:
+    try:
+        return int(request.form.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def form_float(name: str, default: float) -> float:
+    try:
+        return float(request.form.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def form_lines(name: str) -> List[str]:
+    return [line.strip() for line in request.form.get(name, "").splitlines() if line.strip()]
+
+
+def build_gui_config(tab: str, existing: Dict[str, Any]) -> Dict[str, Any]:
+    data = dict(existing)
+    if tab == "manager":
+        data.update({
+            "mode": request.form.get("mode", "live"),
+            "analysis_interval_seconds": form_int("analysis_interval_seconds", 300),
+            "run_first_analysis_immediately": form_bool("run_first_analysis_immediately"),
+            "max_live_iterations": form_int("max_live_iterations", 0),
+            "run_collector": form_bool("run_collector"),
+            "collector_read_existing_logs": form_bool("collector_read_existing_logs"),
+            "collector_warmup_seconds": form_int("collector_warmup_seconds", 10),
+            "stop_collector_when_manager_stops": form_bool("stop_collector_when_manager_stops"),
+            "run_detector": form_bool("run_detector"), "update_baseline": form_bool("update_baseline"),
+            "run_baseline_llm": form_bool("run_baseline_llm"), "run_knowledge_llm": form_bool("run_knowledge_llm"),
+            "run_decision_llm": form_bool("run_decision_llm"), "run_response_executor": form_bool("run_response_executor"),
+            "run_report_llm": form_bool("run_report_llm"), "skip_ai_when_no_new_alerts": form_bool("skip_ai_when_no_new_alerts"),
+            "stop_on_step_error": form_bool("stop_on_step_error"), "show_step_output": form_bool("show_step_output"),
+            "python_executable": request.form.get("python_executable", "").strip(),
+        })
+    elif tab == "detector":
+        size = max(1, form_int("window_size_seconds", 300))
+        mode = request.form.get("window_mode", "non_overlapping")
+        step = max(1, form_int("window_step_seconds", size))
+        if mode == "non_overlapping" and not form_bool("override_window_step"):
+            step = size
+        data.update({"window_size_seconds": size, "window_mode": mode, "window_step_seconds": step,
+                     "alert_history_hours": max(1, form_int("alert_history_hours", 24)),
+                     "min_priority_score_to_alert": max(0, form_int("min_priority_score_to_alert", 3)),
+                     "suppress_repeat_seconds": max(0, form_int("suppress_repeat_seconds", 3600)),
+                     "local_dns_resolvers": form_lines("local_dns_resolvers"),
+                     "infrastructure_nodes": form_lines("infrastructure_nodes")})
+    elif tab == "llm":
+        selected_provider = request.form.get("llm_provider", "mock")
+        provider = "mock" if selected_provider == "mock" else "openai_compatible"
+        data.update({"llm_provider": provider, "llm_connection_mode": selected_provider,
+                     "llm_base_url": request.form.get("llm_base_url", "").strip(),
+                     "llm_model": request.form.get("llm_model", "").strip(), "temperature": form_float("temperature", 0.1),
+                     "llm_api_key": request.form.get("llm_api_key", "")})
+    elif tab == "executor":
+        data.update({"dry_run": form_bool("dry_run"), "enable_opnsense": form_bool("enable_opnsense"),
+                     "opnsense_base_url": request.form.get("opnsense_base_url", "").strip(),
+                     "opnsense_api_key": request.form.get("opnsense_api_key", ""),
+                     "opnsense_api_secret": request.form.get("opnsense_api_secret", ""),
+                     "opnsense_verify_ssl": form_bool("verify_ssl"), "verify_ssl": form_bool("verify_ssl"),
+                     "allow_block_ip": form_bool("allow_block_ip"), "allow_unblock_ip": form_bool("allow_unblock_ip"),
+                     "allow_quarantine_host": form_bool("allow_quarantine_host"), "allow_block_domain": form_bool("allow_block_domain"),
+                     "ip_block_alias": request.form.get("default_block_alias", "").strip(),
+                     "quarantine_alias": request.form.get("quarantine_alias", "").strip()})
+    elif tab == "report":
+        mode = request.form.get("email_mode", "disabled")
+        data.update({"force_regenerate_reports": form_bool("force_regenerate_reports"),
+                     "reports_directory": request.form.get("reports_directory", "reports").strip(),
+                     "notifications_directory": request.form.get("notifications_directory", "notifications").strip(),
+                     "email_enabled": form_bool("email_enabled"), "send_email": form_bool("email_enabled"),
+                     "email_mode": mode, "email_provider": mode,
+                     "smtp_host": request.form.get("smtp_host", "").strip(), "smtp_port": form_int("smtp_port", 587),
+                     "smtp_use_tls": form_bool("smtp_use_tls"), "smtp_username": request.form.get("smtp_username", "").strip(),
+                     "smtp_password": request.form.get("smtp_password", ""), "sender_email": request.form.get("sender_email", "").strip(),
+                     "recipient_email": request.form.get("recipient_email", "").strip(), "analyst_email": request.form.get("recipient_email", "").strip(),
+                     "email_subject_prefix": request.form.get("email_subject_prefix", "[AI SOC]").strip(),
+                     "gmail_email": request.form.get("sender_gmail", "").strip(),
+                     "gmail_app_password": request.form.get("gmail_app_password", "")})
+        if mode == "gmail_app_password":
+            data.update({"smtp_host": "smtp.gmail.com", "smtp_port": 587, "smtp_use_tls": True})
+    return preserve_hidden_secrets(data, existing)
+
+
 def mask_secrets(value: Any, key: str = "") -> Any:
     if isinstance(value, dict):
         return {item_key: mask_secrets(item_value, item_key) for item_key, item_value in value.items()}
@@ -152,6 +254,149 @@ def child_env() -> Dict[str, str]:
     return environment
 
 
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def new_log_path(action: str) -> Path:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    return LOGS_DIR / f"{action}_{stamp}.log"
+
+
+def recent_logs(limit: int = 50) -> List[Dict[str, Any]]:
+    if not LOGS_DIR.exists():
+        return []
+    rows = []
+    for path in sorted(LOGS_DIR.glob("*.log"), key=lambda item: item.stat().st_mtime, reverse=True)[:limit]:
+        content = path.read_text(encoding="utf-8", errors="replace")
+        metadata = {}
+        for line in content.splitlines():
+            if ": " in line:
+                key, value = line.split(": ", 1)
+                if key in {"job", "started_at", "finished_at", "status", "return_code"}:
+                    metadata[key] = value
+        rows.append({"filename": path.name, "size": path.stat().st_size,
+                     "job": metadata.get("job", path.stem.split("_20", 1)[0]),
+                     "started_at": metadata.get("started_at", "—"),
+                     "finished_at": metadata.get("finished_at", "—"),
+                     "status": metadata.get("status", "running" if "finished_at" not in metadata else "finished"),
+                     "modified": datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")})
+    return rows
+
+
+def config_status() -> List[Dict[str, str]]:
+    llm = load_json_file(CONFIG_FILES["llm"])
+    provider = str(llm.get("llm_provider", "mock")).lower()
+    connection_mode = str(llm.get("llm_connection_mode", "public_openai_compatible" if provider == "openai_compatible" else provider))
+    llm_ok = provider == "mock" or bool(llm.get("llm_model") and llm.get("llm_base_url"))
+    if connection_mode == "public_openai_compatible":
+        llm_ok = llm_ok and bool(llm.get("llm_api_key"))
+    report = load_json_file(CONFIG_FILES["report"])
+    email_enabled = bool(report.get("email_enabled", report.get("send_email", False)))
+    email_mode = str(report.get("email_mode", report.get("email_provider", "disabled")))
+    report_ok = CONFIG_FILES["report"].exists()
+    if email_enabled and email_mode == "gmail_app_password":
+        report_ok = report_ok and all(report.get(key) for key in ("gmail_email", "gmail_app_password", "analyst_email"))
+    elif email_enabled and email_mode == "custom_smtp":
+        report_ok = report_ok and all(report.get(key) for key in ("smtp_host", "smtp_username", "smtp_password", "recipient_email"))
+    checks = [
+        ("Manager configuration", MANAGER_CONFIG.exists(), "manager_config.json"),
+        ("Detector configuration", True, "Defaults available" if not DETECTOR_CONFIG.exists() else "detector_config.json"),
+        ("LLM configuration", llm_ok, "Mock is ready or provider fields must be complete"),
+        ("Executor configuration", CONFIG_FILES["executor"].exists(), "executor_config.json"),
+        ("Report configuration", report_ok, "Complete, or disable email until sender/recipient credentials are ready"),
+        ("Zeek log directory", ZEEK_DIR.exists(), str(ZEEK_DIR.name)),
+    ]
+    checks.extend((f"Zeek {name}", (ZEEK_DIR / name).exists(), name) for name in REQUIRED_ZEEK_LOGS)
+    checks.append(("SQLite database", soc_db.DATABASE_FILE.exists(), "Can be initialized on UI startup"))
+    rows = []
+    for name, ok, detail in checks:
+        state = "Ready" if ok else "Missing"
+        if not ok and name == "LLM configuration" and CONFIG_FILES["llm"].exists():
+            state = "Needs attention"
+        if not ok and name == "Report configuration" and CONFIG_FILES["report"].exists():
+            state = "Needs attention"
+        rows.append({"name": name, "state": state, "detail": detail})
+    return rows
+
+
+def required_startup_issues() -> List[str]:
+    required = {"Manager configuration", "LLM configuration", "Executor configuration", "Report configuration", "Zeek log directory"}
+    return [item["name"] for item in config_status() if item["name"] in required and item["state"] != "Ready"]
+
+
+def find_project_python_processes() -> List[Dict[str, Any]]:
+    """Return this project's manager/collector Python processes on Windows."""
+    if os.name != "nt":
+        return []
+    command = (
+        "Get-CimInstance Win32_Process | "
+        "Where-Object { $_.Name -match '^python(w)?(\\.exe)?$' } | "
+        "Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress"
+    )
+    try:
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", command],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if completed.returncode != 0 or not completed.stdout.strip():
+            return []
+        decoded = json.loads(completed.stdout)
+        rows = decoded if isinstance(decoded, list) else [decoded]
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return []
+
+    project_path = str(PROJECT_DIR.resolve()).lower().replace("/", "\\")
+    matches = []
+    for row in rows:
+        command_line = str(row.get("CommandLine") or "")
+        normalized = command_line.lower().replace("/", "\\")
+        script = "soc_manager.py" if "soc_manager.py" in normalized else "collector.py" if "collector.py" in normalized else None
+        if script and project_path in normalized:
+            matches.append({
+                "pid": int(row["ProcessId"]),
+                "parent_pid": int(row.get("ParentProcessId") or 0),
+                "name": str(row.get("Name") or "python"),
+                "command_line": command_line,
+                "script": script,
+            })
+    return matches
+
+
+def find_orphan_collectors() -> List[Dict[str, Any]]:
+    processes = find_project_python_processes()
+    manager_pids = {row["pid"] for row in processes if row["script"] == "soc_manager.py"}
+    return [
+        row for row in processes
+        if row["script"] == "collector.py" and row["parent_pid"] not in manager_pids
+    ]
+
+
+def stop_orphan_collectors() -> tuple[bool, str]:
+    if os.name != "nt":
+        return False, "Orphan collector cleanup is currently available on Windows only."
+    orphans = find_orphan_collectors()
+    if not orphans:
+        return False, "No orphan collector processes detected."
+    stopped = 0
+    for process in orphans:
+        completed = subprocess.run(
+            ["taskkill", "/PID", str(process["pid"]), "/T", "/F"],
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode == 0:
+            stopped += 1
+    if stopped == len(orphans):
+        return True, f"Stopped {stopped} orphan collector process{'es' if stopped != 1 else ''}."
+    return False, f"Stopped {stopped} of {len(orphans)} orphan collector processes."
+
+
 def manager_running() -> bool:
     global _manager_process
     with _manager_lock:
@@ -161,15 +406,22 @@ def manager_running() -> bool:
 
 
 def start_manager_process() -> tuple[bool, str]:
-    global _manager_process
+    global _manager_process, _manager_log_handle, _manager_log_path
     with _manager_lock:
         if _manager_process is not None and _manager_process.poll() is None:
             return False, "Manager is already running."
+        issues = required_startup_issues()
+        if issues:
+            return False, "Configuration needs attention: " + ", ".join(issues)
+        _manager_log_path = new_log_path("manager")
+        _manager_log_handle = _manager_log_path.open("a", encoding="utf-8")
+        _manager_log_handle.write(f"command: {python_command()} soc_manager.py\nstarted_at: {utc_now()}\n\n")
+        _manager_log_handle.flush()
         kwargs: Dict[str, Any] = {
             "cwd": str(PROJECT_DIR),
             "env": child_env(),
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
+            "stdout": _manager_log_handle,
+            "stderr": subprocess.STDOUT,
         }
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -177,48 +429,67 @@ def start_manager_process() -> tuple[bool, str]:
             [python_command(), str(PROJECT_DIR / "soc_manager.py")],
             **kwargs,
         )
-        return True, "Manager started in the background."
+        write_json_file(UI_STATE_FILE, {"manager_log": _manager_log_path.name, "started_at": utc_now()})
+        return True, f"Manager started. Log: {_manager_log_path.name}"
 
 
 def stop_manager_process() -> tuple[bool, str]:
-    global _manager_process
+    global _manager_process, _manager_log_handle
     with _manager_lock:
         if _manager_process is None or _manager_process.poll() is not None:
             _manager_process = None
             return False, "Manager is not running."
-        _manager_process.terminate()
-        try:
-            _manager_process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            _manager_process.kill()
-            _manager_process.wait(timeout=5)
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(_manager_process.pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+            )
+            try:
+                _manager_process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                _manager_process.kill()
+                _manager_process.wait(timeout=5)
+        else:
+            _manager_process.terminate()
+            try:
+                _manager_process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                _manager_process.kill()
+                _manager_process.wait(timeout=5)
         _manager_process = None
-        return True, "Manager stopped."
+        if _manager_log_handle:
+            _manager_log_handle.write(f"\nfinished_at: {utc_now()}\n")
+            _manager_log_handle.close()
+            _manager_log_handle = None
+        return True, "Manager and child collector process tree stopped."
 
 
 def _run_sequence(action: str, scripts: List[Path]) -> None:
     success = True
     message = "Completed successfully."
+    log_path = new_log_path(action)
+    started_at = utc_now()
     try:
-        for script in scripts:
-            completed = subprocess.run(
-                [python_command(), str(script)],
-                cwd=str(PROJECT_DIR),
-                env=child_env(),
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                capture_output=True,
-            )
-            if completed.returncode != 0:
-                success = False
-                message = f"{script.name} failed with exit code {completed.returncode}."
-                break
+        with log_path.open("w", encoding="utf-8") as log:
+            log.write(f"job: {action}\nstarted_at: {started_at}\n\n")
+            for script in scripts:
+                command = [python_command(), str(script)]
+                log.write(f"command: {' '.join(command)}\n")
+                completed = subprocess.run(command, cwd=str(PROJECT_DIR), env=child_env(), text=True,
+                                           encoding="utf-8", errors="replace", capture_output=True)
+                log.write(f"return_code: {completed.returncode}\n--- stdout ---\n{completed.stdout}\n--- stderr ---\n{completed.stderr}\n")
+                if completed.returncode != 0:
+                    success = False
+                    message = f"{script.name} failed with exit code {completed.returncode}."
+                    break
+            log.write(f"\nfinished_at: {utc_now()}\nstatus: {'success' if success else 'failed'}\n")
     except Exception as exc:
         success = False
         message = str(exc)
     with _jobs_lock:
-        _jobs[action] = {"running": False, "success": success, "message": message}
+        _jobs[action] = {"running": False, "success": success, "message": message,
+                         "started_at": started_at, "finished_at": utc_now(), "log": log_path.name}
 
 
 def start_script_action(action: str) -> tuple[bool, str]:
@@ -230,7 +501,7 @@ def start_script_action(action: str) -> tuple[bool, str]:
     with _jobs_lock:
         if _jobs.get(action, {}).get("running"):
             return False, f"{action} is already running."
-        _jobs[action] = {"running": True, "success": None, "message": "Running..."}
+        _jobs[action] = {"running": True, "success": None, "message": "Running...", "started_at": utc_now()}
     threading.Thread(target=_run_sequence, args=(action, scripts), daemon=True).start()
     return True, f"Started {action}."
 
@@ -303,10 +574,14 @@ def dashboard():
 
 @app.route("/pipeline")
 def pipeline_control():
+    orphan_collectors = find_orphan_collectors()
     return render_template(
         "pipeline_control.html",
         title="Pipeline Control",
         config=load_json_file(MANAGER_CONFIG),
+        readiness=config_status(),
+        logs=recent_logs(10),
+        orphan_collectors=orphan_collectors,
     )
 
 
@@ -316,13 +591,17 @@ def control_manager(operation: str):
         ok, message = start_manager_process()
     elif operation == "stop":
         ok, message = stop_manager_process()
-    elif operation == "once":
-        if str(load_json_file(MANAGER_CONFIG).get("mode", "live")).lower() != "once":
-            ok, message = False, "Set manager_config.json mode to 'once' before running one cycle."
-        else:
-            ok, message = start_manager_process()
     else:
         abort(404)
+    flash(message, "success" if ok else "warning")
+    if not ok and operation == "start" and required_startup_issues():
+        return redirect(url_for("configuration", tab="status"))
+    return redirect(url_for("pipeline_control"))
+
+
+@app.post("/control/orphan-collectors/stop")
+def control_orphan_collectors():
+    ok, message = stop_orphan_collectors()
     flash(message, "success" if ok else "warning")
     return redirect(url_for("pipeline_control"))
 
@@ -356,6 +635,7 @@ def detection_windows():
     finalized = query_one("SELECT COUNT(*) AS count FROM detector_windows WHERE status='finalized'")["count"]
     unfinalized = query_one("SELECT COUNT(*) AS count FROM detector_windows WHERE status!='finalized'")["count"]
     chart_rows = list(reversed(windows[:60]))
+    detector = load_json_file(DETECTOR_CONFIG)
     return render_template(
         "detection_windows.html",
         title="Detection Windows",
@@ -365,6 +645,8 @@ def detection_windows():
         chart_labels=[row["window_id"] for row in chart_rows],
         event_values=[row["event_count"] for row in chart_rows],
         alert_values=[row["alert_count"] for row in chart_rows],
+        detector_config={"window_size_seconds": detector.get("window_size_seconds", 300),
+                         "window_step_seconds": detector.get("window_step_seconds", detector.get("window_size_seconds", 300))},
     )
 
 
@@ -533,22 +815,48 @@ def generated_file(kind: str, filename: str):
 @app.route("/configuration", methods=["GET", "POST"])
 def configuration():
     selected = request.values.get("tab", "manager")
-    if selected not in CONFIG_FILES:
+    if selected not in set(CONFIG_FILES) | {"status"}:
         selected = "manager"
+    if selected == "status":
+        return render_template("configuration.html", title="Configuration", selected=selected,
+                               status=config_status(), config={}, config_json="{}")
     path = CONFIG_FILES[selected]
     if request.method == "POST":
         existing = load_json_file(path)
         try:
-            submitted = json.loads(request.form.get("config_json", "{}"))
-            if not isinstance(submitted, dict):
-                raise ValueError("Configuration must be a JSON object.")
-            write_json_file(path, preserve_hidden_secrets(submitted, existing))
+            if request.form.get("action_mode") == "advanced":
+                submitted = json.loads(request.form.get("config_json", "{}"))
+                if not isinstance(submitted, dict):
+                    raise ValueError("Configuration must be a JSON object.")
+                submitted = preserve_hidden_secrets(submitted, existing)
+            else:
+                submitted = build_gui_config(selected, existing)
+            write_json_file(path, submitted)
             flash(f"Saved {path.name}.", "success")
             return redirect(url_for("configuration", tab=selected))
         except (json.JSONDecodeError, ValueError) as exc:
             flash(f"Configuration was not saved: {exc}", "warning")
-    displayed = json.dumps(mask_secrets(load_json_file(path)), indent=2, ensure_ascii=False)
-    return render_template("configuration.html", title="Configuration", selected=selected, config_json=displayed)
+    config = load_json_file(path)
+    if selected == "executor":
+        config.setdefault("verify_ssl", config.get("opnsense_verify_ssl", False))
+    elif selected == "report":
+        config.setdefault("email_enabled", config.get("send_email", False))
+        config.setdefault("email_mode", config.get("email_provider", "disabled"))
+    displayed = json.dumps(mask_secrets(config), indent=2, ensure_ascii=False)
+    return render_template("configuration.html", title="Configuration", selected=selected, config=config,
+                           config_json=displayed, status=config_status(), mask=MASK)
+
+
+@app.route("/logs")
+def logs_page():
+    return render_template("logs.html", title="Pipeline Logs", logs=recent_logs())
+
+
+@app.route("/logs/<filename>")
+def job_log(filename: str):
+    if Path(filename).name != filename or "/" in filename or "\\" in filename or not filename.endswith(".log"):
+        abort(404)
+    return send_from_directory(LOGS_DIR, filename, as_attachment=request.args.get("download") == "1", mimetype="text/plain")
 
 
 @app.route("/statistics")

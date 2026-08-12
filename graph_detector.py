@@ -14,6 +14,7 @@ from soc_db import connect_db, init_db, json_dumps, json_loads, utc_now_iso
 # ==========================
 
 PROJECT_DIR = Path(__file__).resolve().parent
+DETECTOR_CONFIG_FILE = PROJECT_DIR / "detector_config.json"
 
 OUTPUT_FILE = PROJECT_DIR / "graph_findings.jsonl"
 ALERT_HISTORY_FILE = PROJECT_DIR / "alert_history.jsonl"
@@ -23,10 +24,23 @@ GRAPH_IMAGE_FILE = PROJECT_DIR / "network_graph.png"
 # - Analyze traffic in 5-minute windows.
 # - By default this is NOT overlapping yet.
 # - Later the UI can expose these values to the user.
-WINDOW_SIZE_SECONDS = 5 * 60
-WINDOW_STEP_SECONDS = WINDOW_SIZE_SECONDS  # Change to 60 later for overlapping 5-min windows every 1 min.
+def load_detector_config() -> Dict[str, Any]:
+    if not DETECTOR_CONFIG_FILE.exists():
+        return {}
+    try:
+        data = json.loads(DETECTOR_CONFIG_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        print(f"[!] Could not read {DETECTOR_CONFIG_FILE.name}; using detector defaults.")
+        return {}
 
-ALERT_HISTORY_HOURS = 24
+
+DETECTOR_CONFIG = load_detector_config()
+WINDOW_SIZE_SECONDS = max(1, int(DETECTOR_CONFIG.get("window_size_seconds", 5 * 60)))
+WINDOW_MODE = str(DETECTOR_CONFIG.get("window_mode", "non_overlapping"))
+WINDOW_STEP_SECONDS = max(1, int(DETECTOR_CONFIG.get("window_step_seconds", WINDOW_SIZE_SECONDS)))
+
+ALERT_HISTORY_HOURS = max(1, int(DETECTOR_CONFIG.get("alert_history_hours", 24)))
 TOP_EDGE_LIMIT = 10
 
 # ---------------------------------------------------------------
@@ -35,7 +49,7 @@ TOP_EDGE_LIMIT = 10
 # An alert is only emitted if the total priority score reaches this value.
 # 3  = any single meaningful trigger alerts (current behavior).
 # 6  = at least two independent signals must agree (much quieter).
-MIN_PRIORITY_SCORE_TO_ALERT = 3
+MIN_PRIORITY_SCORE_TO_ALERT = max(0, int(DETECTOR_CONFIG.get("min_priority_score_to_alert", 3)))
 
 # If the same node produces the same combination of triggers again within this
 # many seconds, the repeat is counted but not emitted again.
@@ -43,24 +57,26 @@ MIN_PRIORITY_SCORE_TO_ALERT = 3
 # single window for hours, and it is also what keeps overlapping windows
 # (step < size) from multiplying every alert by 5.
 # Set to 0 to disable suppression.
-SUPPRESS_REPEAT_SECONDS = 60 * 60
+SUPPRESS_REPEAT_SECONDS = max(0, int(DETECTOR_CONFIG.get("suppress_repeat_seconds", 60 * 60)))
 
 # ---------------------------------------------------------------
 # NETWORK CONTEXT
 # ---------------------------------------------------------------
 # Internal infrastructure that every host is *supposed* to hammer.
 # Edit these for the network you are monitoring.
-LOCAL_DNS_RESOLVERS = {
+DEFAULT_LOCAL_DNS_RESOLVERS = {
     "192.168.1.1",
     "10.0.2.3",
 }
+LOCAL_DNS_RESOLVERS = set(DETECTOR_CONFIG.get("local_dns_resolvers", DEFAULT_LOCAL_DNS_RESOLVERS))
 
 # Gateways, proxies, resolvers, DCs. Volume rules that ask
 # "why is everyone talking to this node?" are skipped for these.
-INFRASTRUCTURE_NODES = set(LOCAL_DNS_RESOLVERS) | {
+DEFAULT_INFRASTRUCTURE_NODES = DEFAULT_LOCAL_DNS_RESOLVERS | {
     "192.168.1.1",
     "10.0.2.2",
 }
+INFRASTRUCTURE_NODES = set(DETECTOR_CONFIG.get("infrastructure_nodes", DEFAULT_INFRASTRUCTURE_NODES)) | set(LOCAL_DNS_RESOLVERS)
 
 DNS_PORTS = {53, 5353, 853}
 

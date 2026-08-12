@@ -18,8 +18,8 @@
   }));
 })();
 
-window.socChart = (id, labels, values, label, color = '#d79b54', doughnut = false) => {
+window.socChart = (id, labels, values, label, color = '#5b86b6', doughnut = false) => {
   const canvas = document.getElementById(id);
   if (!canvas || typeof Chart === 'undefined') return;
-  new Chart(canvas, {type: doughnut ? 'doughnut' : 'bar', data: {labels, datasets: [{label, data: values, backgroundColor: doughnut ? ['#d79b54','#3d876f','#6471a8','#b84b55','#8e6daa','#57a2a2'] : color, borderRadius: 5}]}, options: {responsive:true, maintainAspectRatio:false, plugins:{legend:{display:doughnut}}, scales:doughnut?{}:{x:{ticks:{display:labels.length<18}},y:{beginAtZero:true}}}});
+  new Chart(canvas, {type: doughnut ? 'doughnut' : 'bar', data: {labels, datasets: [{label, data: values, backgroundColor: doughnut ? ['#5b86b6','#3d876f','#6471a8','#b84b55','#8e6daa','#57a2a2'] : color, borderRadius: 5}]}, options: {responsive:true, maintainAspectRatio:false, plugins:{legend:{display:doughnut}}, scales:doughnut?{}:{x:{ticks:{display:labels.length<18}},y:{beginAtZero:true}}}});
 };

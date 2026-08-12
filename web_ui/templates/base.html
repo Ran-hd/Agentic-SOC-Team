@@ -3,13 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{ title }} · Agentic SOC</title>
+  <title>{{ title }} &middot; Cerberus</title>
+  <link rel="icon" type="image/png" href="{{ url_for('static', filename='img/cerberus_mark.png') }}">
+  <link rel="apple-touch-icon" href="{{ url_for('static', filename='img/cerberus_mark.png') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
 </head>
 <body>
   <aside class="sidebar" id="sidebar">
-    <a class="brand" href="{{ url_for('dashboard') }}"><span class="brand-mark">A</span><span>Agentic SOC</span></a>
+    <a class="brand" href="{{ url_for('dashboard') }}">
+      <img class="sidebar-logo" src="{{ url_for('static', filename='img/cerberus_logo_full.png') }}" alt="Cerberus — Agentic SOC Platform">
+    </a>
     <nav>
       {% set links = [('dashboard','Dashboard','⌂'),('pipeline_control','Pipeline Control','▶'),('collector_page','Collector / Zeek','⇩'),('detection_windows','Detection Windows','▦'),('alerts_page','Alerts','⚠'),('network_graph','Network Graph','◎'),('baselines_page','Baselines','≋'),('ai_agents','AI Agents','✦'),('response_actions','Response Actions','⚙'),('reports_page','Reports','▤'),('configuration','Configuration','☷'),('statistics','Statistics','↗'),('run_history','Run History','◷'),('demo_mode','Demo Mode','◇')] %}
       {% for endpoint,label,icon in links %}<a class="nav-link {{ 'active' if request.endpoint == endpoint }}" href="{{ url_for(endpoint) }}"><span>{{ icon }}</span>{{ label }}</a>{% endfor %}

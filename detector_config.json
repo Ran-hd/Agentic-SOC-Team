@@ -1,0 +1,10 @@
+{
+  "window_size_seconds": 300,
+  "window_mode": "non_overlapping",
+  "window_step_seconds": 300,
+  "alert_history_hours": 24,
+  "min_priority_score_to_alert": 3,
+  "suppress_repeat_seconds": 3600,
+  "local_dns_resolvers": ["192.168.1.1", "10.0.2.3"],
+  "infrastructure_nodes": ["192.168.1.1", "10.0.2.2", "10.0.2.3"]
+}
