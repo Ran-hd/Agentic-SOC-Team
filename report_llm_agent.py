@@ -497,6 +497,8 @@ def build_template_report(
     benign_evidence = ensure_string_list(decision.get("evidence_supporting_benign"))
     uncertainties = ensure_string_list(decision.get("key_uncertainties"))
     recommended_steps = ensure_string_list(decision.get("recommended_next_steps"))
+    calibration = decision.get("calibration", {}) if isinstance(decision.get("calibration"), dict) else {}
+    calibration_adjustments = ensure_string_list(calibration.get("adjustments"))
 
     alert_window = (alert or {}).get("window", {})
     window_start = alert_window.get("window_start", "unknown")
@@ -544,6 +546,9 @@ An alert was reviewed by the Agentic SOC pipeline for host `{node}`. The final d
 - Notify Analyst: `{decision.get('should_notify_analyst', False)}`
 - Trigger Response: `{decision.get('should_trigger_response', False)}`
 - Recommended Response Type: `{decision.get('recommended_response_type', 'unknown')}`
+- Calibration Baseline Strength: `{calibration.get('baseline_strength', 'not available')}`
+- Calibration Direction: `{calibration.get('direction_context', 'not available')}`
+- Calibration Adjustments: `{'; '.join(calibration_adjustments) if calibration_adjustments else 'None'}`
 
 ## 8. Evidence Supporting Suspicion
 {bullet_list(suspicion_evidence)}

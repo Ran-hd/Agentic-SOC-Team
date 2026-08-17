@@ -15,14 +15,14 @@
       <img class="sidebar-logo" src="{{ url_for('static', filename='img/cerberus_logo_full.png') }}" alt="Cerberus — Agentic SOC Platform">
     </a>
     <nav>
-      {% set links = [('dashboard','Dashboard','⌂'),('pipeline_control','Pipeline Control','▶'),('collector_page','Collector / Zeek','⇩'),('detection_windows','Detection Windows','▦'),('alerts_page','Alerts','⚠'),('network_graph','Network Graph','◎'),('baselines_page','Baselines','≋'),('ai_agents','AI Agents','✦'),('response_actions','Response Actions','⚙'),('reports_page','Reports','▤'),('configuration','Configuration','☷'),('statistics','Statistics','↗'),('run_history','Run History','◷'),('demo_mode','Demo Mode','◇')] %}
+      {% set links = [('dashboard','Dashboard','⌂'),('pipeline_control','Pipeline Control','▶'),('collector_page','Collector','⇩'),('detection_windows','Detection Windows','▦'),('alerts_page','Alerts','⚠'),('network_graph','Network Graph','◎'),('baselines_page','Baselines','≋'),('ai_agents','AI Agents','✦'),('response_actions','Response Actions','⚙'),('reports_page','Reports','▤'),('configuration','Configuration','☷'),('statistics','Statistics','↗'),('run_history','Run History','◷'),('demo_mode','Demo Mode','◇')] %}
       {% for endpoint,label,icon in links %}<a class="nav-link {{ 'active' if request.endpoint == endpoint }}" href="{{ url_for(endpoint) }}"><span>{{ icon }}</span>{{ label }}</a>{% endfor %}
     </nav>
   </aside>
   <div class="shell">
     <header class="topbar">
       <button class="icon-button mobile-only" id="menuToggle" aria-label="Toggle navigation">☰</button>
-      <div><h1>{{ title }}</h1><p class="subtitle">SQLite-backed security operations workspace</p></div>
+      <div><h1>{{ title }}</h1></div>
       <div class="top-actions"><span class="status-dot {{ 'online' if manager_running else '' }}"></span><span>{{ 'Manager running' if manager_running else 'Manager stopped' }}</span><button class="icon-button" id="themeToggle" aria-label="Toggle theme">◐</button></div>
     </header>
     <main>

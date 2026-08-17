@@ -264,3 +264,17 @@ python app.py
 ```
 
 Then open `http://127.0.0.1:5000`. Install Flask first with `pip install flask` if it is not already available. The UI reads the existing `soc_events.db` and does not change backend detection, baseline, agent, response, or reporting logic.
+
+## Simulated firewall demo
+
+1. Start the local demo firewall:
+
+   ```bash
+   python simulated_firewall_api.py
+   ```
+
+2. In `executor_config.json`, set `dry_run` to `false`, `enable_simulated_firewall` to `true`, and `simulated_firewall_base_url` to `http://127.0.0.1:5055`.
+3. Run the response executor or a manager analysis cycle.
+4. Open **Response Actions** in the Cerberus UI to view blocked hosts and simulator activity.
+
+The simulator only updates `simulated_firewall_state.json` and `simulated_firewall_actions.jsonl`. It never touches the real system firewall.

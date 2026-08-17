@@ -70,6 +70,11 @@ DEFAULT_CONFIG = {
     # False = call the configured firewall/DNS APIs.
     "dry_run": True,
 
+    # Recommended FYP demo backend. It is local and never touches a real firewall.
+    "enable_simulated_firewall": False,
+    "simulated_firewall_base_url": "http://127.0.0.1:5055",
+    "simulated_firewall_timeout_seconds": 5,
+
     # opnsense is the only real action backend implemented right now.
     # dry_run works even if OPNsense is not configured.
     "target_firewall": "opnsense",
@@ -195,6 +200,18 @@ def load_config() -> Dict[str, Any]:
 
     return {
         "dry_run": env_bool_or_config(merged, "EXECUTOR_DRY_RUN", "dry_run", DEFAULT_CONFIG["dry_run"]),
+        "enable_simulated_firewall": env_bool_or_config(
+            merged, "ENABLE_SIMULATED_FIREWALL", "enable_simulated_firewall",
+            DEFAULT_CONFIG["enable_simulated_firewall"],
+        ),
+        "simulated_firewall_base_url": env_or_config(
+            merged, "SIMULATED_FIREWALL_BASE_URL", "simulated_firewall_base_url",
+            DEFAULT_CONFIG["simulated_firewall_base_url"],
+        ),
+        "simulated_firewall_timeout_seconds": env_int_or_config(
+            merged, "SIMULATED_FIREWALL_TIMEOUT_SECONDS", "simulated_firewall_timeout_seconds",
+            DEFAULT_CONFIG["simulated_firewall_timeout_seconds"],
+        ),
         "target_firewall": str(env_or_config(merged, "EXECUTOR_TARGET_FIREWALL", "target_firewall", DEFAULT_CONFIG["target_firewall"])).lower(),
 
         "opnsense_base_url": env_or_config(merged, "OPNSENSE_BASE_URL", "opnsense_base_url", DEFAULT_CONFIG["opnsense_base_url"]),
@@ -489,6 +506,57 @@ def opnsense_alias_action(config: Dict[str, Any], operation: str, alias_name: st
     return opnsense_post_json(config, path, payload)
 
 
+def simulated_firewall_post_json(config: Dict[str, Any], path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    base_url = str(config.get("simulated_firewall_base_url") or "").rstrip("/")
+    if not base_url:
+        raise ValueError("simulated_firewall_base_url is required when the simulator is enabled.")
+    url = f"{base_url}{path}"
+    request = urllib.request.Request(
+        url=url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    timeout = max(1, int(config.get("simulated_firewall_timeout_seconds", 5)))
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", errors="replace")
+            return json.loads(body) if body.strip() else {"status": "empty_response"}
+    except urllib.error.HTTPError as error:
+        body = error.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {error.code} from simulated firewall: {body[:1000]}") from error
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"Could not connect to simulated firewall: {error}") from error
+
+
+def simulated_firewall_action(
+    config: Dict[str, Any], action_type: str, target_value: str, reason: str, alert_id: str,
+) -> Dict[str, Any]:
+    if action_type in {"block_ip", "quarantine_host"}:
+        path = "/block-host"
+    elif action_type == "unblock_ip":
+        path = "/unblock-host"
+    else:
+        raise ValueError(f"Simulated firewall does not support {action_type!r}.")
+    return simulated_firewall_post_json(
+        config,
+        path,
+        {"ip": target_value, "reason": reason, "alert_id": alert_id},
+    )
+
+
+def simulated_firewall_reason(decision: Dict[str, Any], fallback: str) -> str:
+    """Add demo-friendly scenario context without changing action selection."""
+    calibration = decision.get("calibration", {})
+    indicators = " ".join(calibration.get("strong_indicators", [])) if isinstance(calibration, dict) else ""
+    indicator_text = indicators.lower()
+    if "dns anomaly or tunneling" in indicator_text or "outbound transfer" in indicator_text:
+        return f"DNS tunneling / suspected exfiltration — {fallback}"
+    if "scanning or reconnaissance" in indicator_text or "http attack or probing" in indicator_text:
+        return f"Automated web scanning / offensive tool signatures — {fallback}"
+    return fallback
+
+
 # ==========================
 # ACTION EXECUTION
 # ==========================
@@ -601,6 +669,7 @@ def execute_action(
         "notification_required": False,
         "target_system": "internal",
         "target_alias": None,
+        "api_status": None,
         "api_response": None,
         "result_message": "",
         "executor_error": None,
@@ -668,12 +737,18 @@ def execute_action(
     operation = operation_for_action(action_type)
     target_value = str(action.get("target_value", "")).strip()
 
-    base_result["target_system"] = config["target_firewall"]
+    simulator_supported = action_type in {"block_ip", "unblock_ip", "quarantine_host"}
+    use_simulator = bool(config.get("enable_simulated_firewall")) and simulator_supported
+    base_result["target_system"] = "simulated_firewall" if use_simulator else config["target_firewall"]
     base_result["target_alias"] = alias_name
     base_result["rollback_action"] = build_rollback_action(action)
     base_result["rollback_available"] = base_result["rollback_action"] is not None
 
     if config["dry_run"]:
+        target_description = (
+            "the simulated firewall" if use_simulator
+            else f"OPNsense alias {alias_name}"
+        )
         base_result.update({
             "created_at": now_utc(),
             "status": "simulated",
@@ -681,9 +756,43 @@ def execute_action(
             "notification_required": should_notify(decision, action, "simulated", False),
             "result_message": (
                 f"DRY RUN: would {operation} {target_value} "
-                f"{'to' if operation == 'add' else 'from'} OPNsense alias {alias_name}."
+                f"{'to' if operation == 'add' else 'from'} {target_description}."
             ),
         })
+        return base_result
+
+    if bool(config.get("enable_simulated_firewall")) and not simulator_supported:
+        message = f"Simulated firewall does not support action {action_type!r}."
+        base_result.update({
+            "created_at": now_utc(), "status": "unsupported", "api_status": "failed",
+            "notification_required": should_notify(decision, action, "unsupported", False),
+            "result_message": message, "executor_error": message,
+        })
+        return base_result
+
+    if use_simulator:
+        try:
+            action_reason = simulated_firewall_reason(
+                decision, str(action.get("reason") or "Cerberus response action")
+            )
+            api_response = simulated_firewall_action(
+                config, action_type, target_value, action_reason,
+                str(alert_id or ""),
+            )
+            base_result.update({
+                "created_at": now_utc(), "status": "executed", "executed": True,
+                "api_status": "success", "api_response": api_response,
+                "notification_required": should_notify(decision, action, "executed", True),
+                "result_message": f"Executed {action_type} for {target_value} using the simulated firewall.",
+            })
+        except Exception as exc:
+            base_result.update({
+                "created_at": now_utc(), "status": "failed", "executed": False,
+                "api_status": "failed", "api_response": None,
+                "notification_required": should_notify(decision, action, "failed", False),
+                "executor_error": str(exc),
+                "result_message": f"Failed to execute {action_type} using the simulated firewall: {exc}",
+            })
         return base_result
 
     if config["target_firewall"] != "opnsense":
@@ -703,6 +812,7 @@ def execute_action(
             "created_at": now_utc(),
             "status": "executed",
             "executed": True,
+            "api_status": "success",
             "notification_required": should_notify(decision, action, "executed", True),
             "api_response": api_response,
             "result_message": (
@@ -715,6 +825,7 @@ def execute_action(
             "created_at": now_utc(),
             "status": "failed",
             "executed": False,
+            "api_status": "failed",
             "notification_required": should_notify(decision, action, "failed", False),
             "executor_error": str(exc),
             "result_message": f"Failed to execute {action_type}: {exc}",
@@ -731,7 +842,7 @@ def execute_decision(decision_record: Dict[str, Any], config: Dict[str, Any]) ->
         result = execute_action(decision_record, action, index, config)
         results.append(result)
 
-        if not config["dry_run"] and result.get("target_system") == "opnsense":
+        if not config["dry_run"] and result.get("target_system") in {"opnsense", "simulated_firewall"}:
             time.sleep(config["api_call_delay_seconds"])
 
     return results
@@ -750,6 +861,9 @@ def main() -> None:
     print(f"[+] Compatibility JSONL export: {OUTPUT_FILE}")
     print(f"[+] Dry run: {config['dry_run']}")
     print(f"[+] Target firewall: {config['target_firewall']}")
+    print(f"[+] Simulated firewall enabled: {config['enable_simulated_firewall']}")
+    if config["enable_simulated_firewall"]:
+        print(f"[+] Simulated firewall URL: {config['simulated_firewall_base_url']}")
     print()
 
     init_db()

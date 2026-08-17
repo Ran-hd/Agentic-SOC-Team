@@ -1,3 +1,39 @@
-{% extends 'base.html' %}{% block content %}
-<section class="notice"><strong>Deterministic executor results</strong><p>This page displays stored outcomes. Action execution remains controlled by <code>executor_config.json</code>, including dry-run mode.</p></section><section class="panel"><div class="table-wrap"><table><thead><tr><th>Alert</th><th>Action</th><th>Target</th><th>Executed</th><th>Dry run</th><th>Created</th><th>Result</th></tr></thead><tbody>{% for row in actions %}<tr><td><a href="{{ url_for('incident_detail', alert_id=row.alert_id) }}">{{ row.alert_id }}</a></td><td><span class="badge">{{ row.action_type }}</span></td><td>{{ row.target_type or '—' }}: {{ row.target_value or '—' }}</td><td><span class="badge {{ 'good' if row.executed else '' }}">{{ 'yes' if row.executed else 'no' }}</span></td><td>{{ 'yes' if row.dry_run else 'no' }}</td><td>{{ row.created_at }}</td><td><details><summary>JSON</summary><pre>{{ row.payload|tojson(indent=2) }}</pre></details></td></tr>{% else %}<tr><td colspan="7" class="empty">No response actions recorded.</td></tr>{% endfor %}</tbody></table></div></section>
+{% extends 'base.html' %}
+{% block content %}
+<section class="notice">
+  <strong>Deterministic executor results</strong>
+  <p>This page displays stored outcomes. Action execution remains controlled by <code>executor_config.json</code>, including dry-run mode.</p>
+</section>
+<div class="two-column equal">
+  <section class="panel">
+    <div class="panel-head"><div><span class="eyebrow">Demo containment</span><h2>Simulated Firewall</h2></div><span class="badge {{ 'good' if simulator.health == 'ok' else 'bad' }}">{{ simulator.health }}</span></div>
+    <p>This local demo service never modifies the operating-system firewall.</p>
+    <div class="panel-head"><strong>{{ simulator.blocked_hosts|length }} blocked hosts</strong>{% if simulator.health == 'ok' %}<form method="post" action="{{ url_for('reset_simulated_firewall') }}"><button class="button danger small">Reset Demo Firewall</button></form>{% endif %}</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>IP</th><th>Reason</th><th>Details</th></tr></thead>
+      <tbody>
+        {% for host in simulator.blocked_hosts %}
+        <tr>
+          <td class="mono">{{ host.ip }}</td><td class="firewall-reason">{{ host.reason_label }}</td>
+          <td><details class="firewall-details"><summary>View</summary><dl class="firewall-detail-grid">
+            <dt>Full reason</dt><dd>{{ host.reason }}</dd>
+            <dt>Alert ID</dt><dd class="mono">{{ host.alert_id or '—' }}</dd>
+            <dt>Blocked at</dt><dd>{{ host.created_at or '—' }}</dd>
+            <dt>Action result</dt><dd><pre>{{ host.action_result|tojson(indent=2) }}</pre></dd>
+          </dl></details></td>
+        </tr>
+        {% else %}<tr><td colspan="3" class="empty">{{ 'Simulator unavailable.' if simulator.health != 'ok' else 'No hosts are blocked.' }}</td></tr>{% endfor %}
+      </tbody>
+    </table></div>
+  </section>
+  <section class="panel"><h2>Recent simulator activity</h2><div class="card-list">
+    {% for item in simulator_actions %}<div><span class="badge">{{ item.action }}</span> <strong>{{ item.ip or 'all hosts' }}</strong><br><small>{{ item.timestamp }} · {{ item.reason }}</small></div>{% else %}<p class="empty">No simulator actions recorded.</p>{% endfor %}
+  </div></section>
+</div>
+<section class="panel"><div class="table-wrap"><table>
+  <thead><tr><th>Alert</th><th>Action</th><th>Target</th><th>Executed</th><th>Dry run</th><th>Created</th><th>Result</th></tr></thead>
+  <tbody>{% for row in actions %}<tr>
+    <td><a href="{{ url_for('incident_detail', alert_id=row.alert_id) }}">{{ row.alert_id }}</a></td><td><span class="badge">{{ row.action_type }}</span></td><td>{{ row.target_type or '—' }}: {{ row.target_value or '—' }}</td><td><span class="badge {{ 'good' if row.executed else '' }}">{{ 'yes' if row.executed else 'no' }}</span></td><td>{{ 'yes' if row.dry_run else 'no' }}</td><td>{{ row.created_at }}</td><td><details><summary>JSON</summary><pre>{{ row.payload|tojson(indent=2) }}</pre></details></td>
+  </tr>{% else %}<tr><td colspan="7" class="empty">No response actions recorded.</td></tr>{% endfor %}</tbody>
+</table></div></section>
 {% endblock %}

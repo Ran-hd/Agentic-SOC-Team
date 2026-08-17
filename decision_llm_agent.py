@@ -28,6 +28,7 @@ Environment variables override llm_config.json.
 """
 
 import json
+import ipaddress
 import os
 import time
 import urllib.error
@@ -228,7 +229,12 @@ def load_pending_decision_inputs(
 def load_database_alert_history(connection: Any) -> List[Dict[str, Any]]:
     history = []
     rows = connection.execute(
-        "SELECT alert_json, created_at FROM alerts ORDER BY created_at, alert_id"
+        """
+        SELECT alerts.alert_json, alerts.created_at, decision_findings.decision_json
+        FROM alerts
+        LEFT JOIN decision_findings ON decision_findings.alert_id = alerts.alert_id
+        ORDER BY alerts.created_at, alerts.alert_id
+        """
     ).fetchall()
     for row in rows:
         alert = json_loads(row["alert_json"])
@@ -237,6 +243,8 @@ def load_database_alert_history(connection: Any) -> List[Dict[str, Any]]:
 
         window = alert.get("window", {})
         triggers = alert.get("triggers", [])
+        stored_finding = json_loads(row["decision_json"])
+        stored_decision = stored_finding.get("decision") if isinstance(stored_finding, dict) else None
         history.append({
             "alert_id": alert.get("alert_id"),
             "node": alert.get("node"),
@@ -254,6 +262,9 @@ def load_database_alert_history(connection: Any) -> List[Dict[str, Any]]:
             "repeat_signature": alert.get("repeat_signature"),
             "graph_metrics": alert.get("graph_metrics", {}),
             "behavior_features": alert.get("behavior_features", {}),
+            "suspicious_outgoing_edges": alert.get("edge_context", {}).get("suspicious_outgoing_edges", []),
+            "suspicious_incoming_edges": alert.get("edge_context", {}).get("suspicious_incoming_edges", []),
+            "peer_decision": stored_decision if isinstance(stored_decision, dict) else None,
         })
     return history
 
@@ -368,7 +379,21 @@ def filter_related_history(
             <= record_created_dt
             < current_created_dt
         )
-        if not earlier_window and not earlier_created:
+        same_window = bool(
+            current_alert.get("window", {}).get("window_id")
+            and record.get("window_id") == current_alert.get("window", {}).get("window_id")
+        )
+        current_edges = (
+            current_alert.get("edge_context", {}).get("suspicious_outgoing_edges", [])
+            + current_alert.get("edge_context", {}).get("suspicious_incoming_edges", [])
+        )
+        record_edges = record.get("suspicious_outgoing_edges", []) + record.get("suspicious_incoming_edges", [])
+        same_edge = any(
+            left.get("source") == right.get("source") and left.get("target") == right.get("target")
+            for left in current_edges for right in record_edges
+        )
+        same_window_peer = same_window and same_edge
+        if not earlier_window and not earlier_created and not same_window_peer:
             continue
 
         same_node = current_node is not None and record.get("node") == current_node
@@ -378,7 +403,7 @@ def filter_related_history(
         )
         same_signature = bool(current_repeat_signature and record.get("repeat_signature") == current_repeat_signature)
 
-        if same_node or shared_trigger or shared_category or same_signature:
+        if same_node or shared_trigger or shared_category or same_signature or same_window_peer:
             related.append(record)
 
     related.sort(key=lambda item: item.get("window_end_ts", 0), reverse=True)
@@ -497,6 +522,176 @@ def reduce_history_record_for_llm(record: Dict[str, Any]) -> Dict[str, Any]:
         "suspicious_edge_count": record.get("suspicious_edge_count", 0),
         "suspicious_outgoing_edges": keep_first(record.get("suspicious_outgoing_edges", []), 5),
         "suspicious_incoming_edges": keep_first(record.get("suspicious_incoming_edges", []), 5),
+        "peer_decision": record.get("peer_decision"),
+    }
+
+
+# ==========================
+# GENERAL SOC CALIBRATION
+# ==========================
+
+def is_internal_ip(value: Any) -> bool:
+    try:
+        address = ipaddress.ip_address(str(value))
+        if address.version == 4:
+            private_networks = (
+                ipaddress.ip_network("10.0.0.0/8"),
+                ipaddress.ip_network("172.16.0.0/12"),
+                ipaddress.ip_network("192.168.0.0/16"),
+                ipaddress.ip_network("169.254.0.0/16"),
+                ipaddress.ip_network("127.0.0.0/8"),
+            )
+            return any(address in network for network in private_networks)
+        return address.is_private or address.is_link_local or address.is_loopback
+    except ValueError:
+        return False
+
+
+def numeric_value(mapping: Any, *keys: str) -> float:
+    """Find the first numeric structured field by key, including nested evidence."""
+    if not isinstance(mapping, dict):
+        return 0.0
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    for value in mapping.values():
+        if isinstance(value, dict):
+            found = numeric_value(value, *keys)
+            if found:
+                return found
+    return 0.0
+
+
+def text_tokens(value: Any) -> str:
+    if isinstance(value, dict):
+        return " ".join(text_tokens(item) for item in value.values())
+    if isinstance(value, list):
+        return " ".join(text_tokens(item) for item in value)
+    return str(value or "").lower()
+
+
+def build_evidence_calibration(
+    alert: Dict[str, Any],
+    baseline_finding: Optional[Dict[str, Any]],
+    knowledge_finding: Optional[Dict[str, Any]],
+    related_history: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Classify broad SOC evidence without exact IP/domain or dataset rules."""
+    strong: List[str] = []
+    benign: List[str] = []
+    adjustments: List[str] = []
+    trigger_text = text_tokens(alert.get("triggers", []))
+    features = alert.get("behavior_features", {})
+    metrics = alert.get("graph_metrics", {})
+    context = alert.get("node_context", {})
+    edges = alert.get("edge_context", {})
+    baseline = extract_analysis(baseline_finding)
+    knowledge = extract_analysis(knowledge_finding)
+
+    dns_queries = numeric_value(features, "dns_queries", "dns_query_count")
+    unique_domains = numeric_value(features, "unique_domains", "unique_domain_count")
+    failed_dns = numeric_value(features, "failed_dns_queries", "dns_failures")
+    http_requests = numeric_value(features, "http_requests", "http_request_count")
+    unique_ports = numeric_value(features, "unique_ports", "unique_port_count") or len(context.get("ports", []))
+    destination_count = numeric_value(metrics, "out_degree") or len(alert.get("neighbors", {}).get("outgoing_destinations", []))
+
+    if "dns" in trigger_text and sum((dns_queries > 0, unique_domains > 0, failed_dns > 0)) >= 2:
+        strong.append("multi-signal DNS anomaly or tunneling-like behavior")
+    if any(token in trigger_text for token in ("scan", "recon", "port_sweep", "host_sweep")) or (unique_ports >= 10 and destination_count >= 10):
+        strong.append("broad port/host scanning or reconnaissance behavior")
+    if "http" in trigger_text and (http_requests > 0 or any(token in trigger_text for token in ("exploit", "probe", "admin", "login"))):
+        strong.append("HTTP attack or probing indicators")
+    user_agent_text = text_tokens(context.get("user_agents", []))
+    offensive_tool_user_agent = any(
+        tool in user_agent_text
+        for tool in ("sqlmap", "nikto", "masscan", "curl", "python-requests")
+    )
+
+    node = alert.get("node")
+    internal_node = is_internal_ip(node)
+    outbound_bytes = 0.0
+    inbound_bytes = 0.0
+    external_outbound = False
+    secondary_edge = False
+    for edge in edges.get("top_outgoing_edges", []) + edges.get("suspicious_outgoing_edges", []):
+        sent = numeric_value(edge, "bytes_sent")
+        received = numeric_value(edge, "bytes_received")
+        outbound_bytes = max(outbound_bytes, sent)
+        inbound_bytes = max(inbound_bytes, received)
+        if internal_node and edge.get("target") and not is_internal_ip(edge.get("target")):
+            external_outbound = True
+    if internal_node and external_outbound and outbound_bytes >= max(1_000_000, inbound_bytes * 3):
+        strong.append("large asymmetric outbound transfer from an internal host to an external destination")
+    if not internal_node:
+        current_window_id = alert.get("window", {}).get("window_id")
+        incoming_internal_sources = {
+            edge.get("source") for edge in edges.get("suspicious_incoming_edges", [])
+            if is_internal_ip(edge.get("source"))
+        }
+        # Only weaken a destination mirror when a matching internal source-side
+        # alert is actually present. Same-window correlation is not inferred.
+        for record in related_history:
+            same_window = current_window_id and record.get("window_id") == current_window_id
+            matching_source = record.get("node") in incoming_internal_sources
+            matching_target = any(
+                edge.get("target") == node
+                for edge in record.get("suspicious_outgoing_edges", [])
+            )
+            if same_window and matching_source and matching_target:
+                secondary_edge = True
+                adjustments.append("public destination-side edge alert correlated with the internal source-side incident")
+                peer_decision = record.get("peer_decision") or {}
+                if peer_decision.get("final_verdict") in {"benign", "likely_benign"}:
+                    benign.append("same-window internal source-side incident has a benign calibrated decision")
+                break
+
+    baseline_status = str((baseline_finding or {}).get("baseline_status") or baseline.get("baseline_status") or "missing").lower()
+    baseline_unusual = baseline.get("is_behavior_unusual_for_this_device") is True
+    baseline_normal = baseline.get("is_behavior_unusual_for_this_device") is False
+    baseline_strength = baseline_status if baseline_status in {"mature", "usable_limited", "learning"} else "missing"
+    knowledge_level = str(knowledge.get("general_suspicion_level", "unknown")).lower()
+    knowledge_confidence = str(knowledge.get("knowledge_confidence", "unknown")).lower()
+
+    if baseline_unusual:
+        strong.append(f"behavior is unusual against a {baseline_strength} device baseline")
+    elif baseline_normal:
+        benign.append(f"behavior is normal for the device according to a {baseline_strength} baseline")
+    if knowledge_level in {"high", "critical"}:
+        strong.append(f"Knowledge Agent reports {knowledge_level} general suspicion")
+    elif knowledge_level in {"low", "informational"} and knowledge.get("benign_explanations"):
+        benign.append("Knowledge Agent gives low suspicion with specific benign context")
+
+    knowledge_text = text_tokens(knowledge)
+    benign_style_terms = ("update", "package", "download", "cdn", "developer", "telemetry", "cloud service", "routine")
+    if knowledge_level in {"low", "informational"} and any(term in knowledge_text for term in benign_style_terms):
+        benign.append("trusted update/CDN/developer-tooling style behavior is plausibly explained")
+    if inbound_bytes > outbound_bytes * 3 and not any("outbound transfer" in item for item in strong):
+        benign.append("traffic is predominantly an inbound download rather than an outbound upload")
+    if related_history:
+        strong.append(f"{len(related_history)} related earlier alert(s) provide correlation context")
+
+    serious = [item for item in strong if not item.startswith("behavior is unusual") and "related earlier" not in item]
+    independent_strong = len(serious)
+    strong_benign_context = len(benign) >= 2 and knowledge_level in {"low", "informational"}
+    direction = (
+        "secondary_public_destination" if secondary_edge else
+        "internal_to_external_outbound" if external_outbound else
+        "internal_node" if internal_node else "external_or_unknown_node"
+    )
+    return {
+        "strong_indicators": list(dict.fromkeys(strong)),
+        "benign_indicators": list(dict.fromkeys(benign)),
+        "baseline_strength": baseline_strength,
+        "baseline_unusual": baseline_unusual,
+        "knowledge_suspicion": knowledge_level,
+        "knowledge_confidence": knowledge_confidence,
+        "direction_context": direction,
+        "independent_strong_indicator_count": independent_strong,
+        "strong_benign_context": strong_benign_context,
+        "secondary_edge_alert": secondary_edge,
+        "offensive_tool_user_agent": offensive_tool_user_agent,
+        "adjustments": adjustments,
     }
 
 
@@ -510,6 +705,7 @@ def build_messages(
     knowledge_finding: Optional[Dict[str, Any]],
     related_history: List[Dict[str, Any]],
 ) -> List[Dict[str, str]]:
+    calibration = build_evidence_calibration(alert, baseline_finding, knowledge_finding, related_history)
     system_prompt = """
 You are the Final Decision Agent in an Agentic SOC system.
 
@@ -521,8 +717,16 @@ Your job is to combine:
 
 Important rules:
 - The detector priority_score is for queue priority only. It is NOT severity.
+- The detector is a pre-filter, not a final verdict.
 - The Baseline Agent answers whether the behavior is unusual for this specific device.
 - The Knowledge Agent answers what the behavior could mean in cybersecurity generally.
+- Balance device-specific baseline evidence with general cybersecurity evidence.
+- Do not overreact to benign noisy infrastructure, routine downloads, or well-explained update/CDN/tooling patterns.
+- Do not underreact to strong multi-signal DNS, scanning, HTTP probing, or outbound-transfer evidence.
+- A missing baseline lowers confidence but does not automatically make the verdict unknown.
+- Use unknown sparingly, only when evidence is genuinely insufficient or materially conflicting.
+- Explain both suspicious evidence and benign context in the corresponding output fields.
+- Treat a public destination-side alert as correlated/secondary when the same outbound edge is better explained by an internal source-side incident.
 - Alert history shows repetition/correlation, not normality by itself.
 - Repeated alerts may mean benign repeated behavior OR persistent suspicious behavior. Do not assume either without evidence.
 - Do not invent evidence that is not in the inputs.
@@ -606,6 +810,7 @@ Important rules:
         "baseline_agent_result": baseline_finding,
         "knowledge_agent_result": knowledge_finding,
         "related_alert_history": related_history,
+        "general_soc_calibration_hints": calibration,
     }
 
     return [
@@ -1061,6 +1266,215 @@ def normalize_decision(
     return normalized
 
 
+def apply_decision_calibration(
+    decision: Dict[str, Any],
+    alert: Dict[str, Any],
+    baseline_finding: Optional[Dict[str, Any]],
+    knowledge_finding: Optional[Dict[str, Any]],
+    related_history: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Apply explainable SOC guardrails without dataset-specific identities."""
+    calibrated = dict(decision)
+    evidence = build_evidence_calibration(alert, baseline_finding, knowledge_finding, related_history)
+    adjustments = list(evidence["adjustments"])
+    strong_count = int(evidence["independent_strong_indicator_count"])
+    strong_benign = bool(evidence["strong_benign_context"])
+    baseline_strength = evidence["baseline_strength"]
+
+    severity_rank = {"unknown": 0, "informational": 1, "low": 2, "medium": 3, "high": 4, "critical": 5}
+    confidence_rank = {"low": 1, "medium": 2, "high": 3}
+
+    def raise_severity(minimum: str) -> None:
+        if severity_rank.get(calibrated.get("severity", "unknown"), 0) < severity_rank[minimum]:
+            adjustments.append(f"severity raised to {minimum} by multi-signal evidence floor")
+            calibrated["severity"] = minimum
+
+    def raise_confidence(minimum: str) -> None:
+        if confidence_rank.get(calibrated.get("confidence", "low"), 1) < confidence_rank[minimum]:
+            adjustments.append(f"confidence raised to {minimum} because independent evidence agrees")
+            calibrated["confidence"] = minimum
+
+    # A baseline absence changes certainty, not the meaning of concerning traffic.
+    if strong_count >= 1 and not strong_benign:
+        if calibrated.get("final_verdict") in {"unknown", "benign", "likely_benign"}:
+            calibrated["final_verdict"] = "suspicious"
+            adjustments.append("verdict floored at suspicious by strong behavioral evidence")
+        raise_severity("medium")
+        if strong_count >= 2 or baseline_strength in {"mature", "usable_limited"}:
+            raise_confidence("medium")
+
+    # Multiple independent malicious categories should never remain low/low.
+    if strong_count >= 2 and not strong_benign:
+        raise_severity("medium")
+        raise_confidence("medium")
+
+    # Strong benign agreement reduces alert fatigue, unless serious evidence remains.
+    if strong_benign and strong_count == 0:
+        if calibrated.get("final_verdict") not in {"benign", "likely_benign"}:
+            calibrated["final_verdict"] = "likely_benign"
+            adjustments.append("verdict downgraded because baseline/knowledge context supports benign noisy behavior")
+        calibrated["severity"] = "low"
+        calibrated["should_trigger_response"] = False
+        calibrated["recommended_response_type"] = "report_only"
+        calibrated["notification_required"] = bool(evidence["baseline_unusual"])
+        calibrated["should_notify_analyst"] = bool(evidence["baseline_unusual"])
+        calibrated["response_actions"] = [{
+            "action_type": "report_only", "target_type": "report", "target_value": "incident_report",
+            "reason": "Strong benign context and no serious malicious indicator; retain a report for audit.",
+            "urgency": "low", "requires_executor": False,
+        }]
+
+    # Destination-side mirrors are correlated rather than independent containment cases.
+    if evidence["secondary_edge_alert"]:
+        peer_benign = any("source-side incident has a benign" in item for item in evidence["benign_indicators"])
+        if peer_benign:
+            calibrated["final_verdict"] = "likely_benign"
+        elif calibrated.get("final_verdict") == "unknown":
+            calibrated["final_verdict"] = "suspicious"
+        calibrated["severity"] = "low"
+        calibrated["should_trigger_response"] = False
+        calibrated["recommended_response_type"] = "report_only"
+        calibrated["notification_required"] = False
+        calibrated["should_notify_analyst"] = False
+        calibrated["response_actions"] = [{
+            "action_type": "report_only", "target_type": "report", "target_value": "incident_report",
+            "reason": "Correlated destination-side edge alert; investigate the internal source-side incident as primary.",
+            "urgency": "low", "requires_executor": False,
+        }]
+
+    # Keep the final response flag, recommendation, and executor actions aligned.
+    # Containment is reserved for a high-confidence malicious internal source;
+    # destination/victim alerts and benign activity remain review-only.
+    strong_indicators = evidence["strong_indicators"]
+    internal_source_categories = {
+        "dns_or_exfiltration": any(
+            "DNS anomaly or tunneling-like" in item or "outbound transfer" in item
+            for item in strong_indicators
+        ),
+        "offensive_scanning": any(
+            "scanning or reconnaissance" in item or "HTTP attack or probing" in item
+            for item in strong_indicators
+        ),
+    }
+    edge_context = alert.get("edge_context", {})
+    suspicious_outgoing = edge_context.get("suspicious_outgoing_edges", [])
+    suspicious_incoming = edge_context.get("suspicious_incoming_edges", [])
+    internal_source = (
+        is_internal_ip(alert.get("node"))
+        and bool(suspicious_outgoing)
+        and any(internal_source_categories.values())
+    )
+    internal_target = (
+        is_internal_ip(alert.get("node"))
+        and bool(suspicious_incoming)
+        and not bool(suspicious_outgoing)
+    )
+    web_scan_evidence = any(
+        "scanning or reconnaissance" in item or "HTTP attack or probing" in item
+        for item in strong_indicators
+    )
+    offensive_web_scan_source = (
+        internal_source
+        and web_scan_evidence
+        and bool(evidence["offensive_tool_user_agent"])
+    )
+    high_confidence_malicious = (
+        calibrated.get("final_verdict") == "likely_malicious"
+        and calibrated.get("confidence") == "high"
+    )
+
+    if offensive_web_scan_source:
+        calibrated["final_verdict"] = "likely_malicious"
+        calibrated["severity"] = "high"
+        calibrated["confidence"] = "high"
+        high_confidence_malicious = True
+        adjustments.append("offensive-tool HTTP scanning source classified as high-confidence malicious")
+
+    if high_confidence_malicious and internal_source:
+        response_reason = (
+            "High-confidence malicious behavior originates from this internal host; "
+            "quarantine is recommended for the demo containment workflow."
+        )
+        calibrated["should_trigger_response"] = True
+        calibrated["recommended_response_type"] = "quarantine_host"
+        calibrated["should_notify_analyst"] = True
+        calibrated["notification_required"] = True
+        calibrated["response_actions"] = [
+            {
+                "action_type": "quarantine_host", "target_type": "host_ip",
+                "target_value": str(alert.get("node") or ""), "reason": response_reason,
+                "urgency": "high", "requires_executor": True,
+            },
+            {
+                "action_type": "notify_analyst", "target_type": "analyst",
+                "target_value": "soc_analyst", "reason": response_reason,
+                "urgency": "high", "requires_executor": False,
+            },
+        ]
+        adjustments.append("response calibrated to quarantine the high-confidence malicious internal source")
+    elif internal_target:
+        if web_scan_evidence:
+            calibrated["final_verdict"] = "suspicious"
+            calibrated["severity"] = "medium"
+            calibrated["confidence"] = "high"
+            adjustments.append("HTTP scanning destination classified as the suspicious victim-side incident")
+        calibrated["should_trigger_response"] = False
+        calibrated["recommended_response_type"] = "report_only"
+        calibrated["should_notify_analyst"] = True
+        calibrated["notification_required"] = True
+        calibrated["response_actions"] = [
+            {
+                "action_type": "report_only", "target_type": "report",
+                "target_value": "incident_report",
+                "reason": "This node is the destination/victim side of the suspicious activity; do not contain it.",
+                "urgency": "medium", "requires_executor": False,
+            },
+            {
+                "action_type": "notify_analyst", "target_type": "analyst",
+                "target_value": "soc_analyst",
+                "reason": "Notify an analyst to review the target host and the source-side incident.",
+                "urgency": "medium", "requires_executor": False,
+            },
+        ]
+        adjustments.append("response calibrated to analyst review for the destination/victim host")
+    elif calibrated.get("final_verdict") in {"benign", "likely_benign"}:
+        calibrated["should_trigger_response"] = False
+        calibrated["recommended_response_type"] = "report_only"
+        if calibrated.get("severity") in {"informational", "low"}:
+            calibrated["should_notify_analyst"] = False
+            calibrated["notification_required"] = False
+        calibrated["response_actions"] = [{
+            "action_type": "report_only", "target_type": "report", "target_value": "incident_report",
+            "reason": "Benign or likely benign activity requires no automated containment.",
+            "urgency": "low", "requires_executor": False,
+        }]
+        adjustments.append("response calibrated to report-only for benign activity")
+    elif calibrated.get("recommended_response_type") in {"none", "monitor", "investigate", "report_only", "unknown"}:
+        # A passive recommendation must never carry an active response flag or
+        # stale containment action supplied by the model.
+        calibrated["should_trigger_response"] = False
+        calibrated["response_actions"] = build_default_response_actions(
+            calibrated.get("recommended_response_type", "report_only"),
+            bool(calibrated.get("should_notify_analyst")),
+            False,
+            alert,
+            calibrated.get("severity", "unknown"),
+        )
+        adjustments.append("passive response recommendation aligned with trigger_response=false")
+
+    calibrated["evidence_supporting_suspicion"] = list(dict.fromkeys(
+        ensure_string_list(calibrated.get("evidence_supporting_suspicion")) + evidence["strong_indicators"]
+    ))
+    calibrated["evidence_supporting_benign"] = list(dict.fromkeys(
+        ensure_string_list(calibrated.get("evidence_supporting_benign")) + evidence["benign_indicators"]
+    ))
+    evidence["adjustments"] = list(dict.fromkeys(adjustments))
+    calibrated["calibration"] = evidence
+
+    # Re-normalize actions and notification flags after calibration adjustments.
+    return normalize_decision(calibrated, alert, baseline_finding, knowledge_finding, related_history)
+
+
 # ==========================
 # MOCK / RULE-BASED FALLBACK
 # ==========================
@@ -1325,6 +1739,15 @@ def analyze_one_alert(
                 )
                 source = "llm_error_no_fallback"
 
+    # Apply the same general, explainable guardrails to live LLM output and the
+    # deterministic fallback. This avoids exact IP/domain and fixture overfitting.
+    decision = normalize_decision(
+        decision, reduced_alert, reduced_baseline_finding, reduced_knowledge_finding, reduced_history
+    )
+    decision = apply_decision_calibration(
+        decision, reduced_alert, reduced_baseline_finding, reduced_knowledge_finding, reduced_history
+    )
+
     return {
         "type": "decision_llm_finding",
         "created_at": now_utc(),
@@ -1419,6 +1842,12 @@ def main() -> None:
             )
         if cursor.rowcount == 1:
             inserted_results.append(result)
+            # Make the calibrated source decision available to a same-window
+            # destination mirror processed later in this run.
+            for history_record in alert_history:
+                if history_record.get("alert_id") == alert_id:
+                    history_record["peer_decision"] = decision
+                    break
 
         # Small delay to be gentle with remote APIs.
         if config["llm_provider"] != "mock":

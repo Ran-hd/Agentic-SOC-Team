@@ -3,8 +3,7 @@
 #empty_field	(empty)
 #unset_field	-
 #path	files
-#open	2026-05-07-15-05-50
-#fields	ts	fuid	uid	id.orig_h	id.orig_p	id.resp_h	id.resp_p	source	depth	analyzers	mime_type	filename	duration	local_orig	is_orig	seen_bytes	total_bytes	missing_bytes	overflow_bytes	timedout	parent_fuid	md5	sha1	sha256	extracted	extracted_cutoff	extracted_size
-#types	time	string	string	addr	port	addr	port	string	count	set[string]	string	string	interval	bool	bool	count	count	count	count	bool	string	string	string	string	string	bool	count
-1778180749.970470	F4UyK62IK4UIxNWwR6	C9sO4j4BWYqyticZcd	10.0.2.15	43210	142.251.36.206	80	HTTP	0	(empty)	text/html	-	0.000000	F	F	348	348	0	0	F	-	-	-	-	-	-	-
-1778181488.531607	FQcvuq4NSYb44ZfNT9	CXhXTf1MfqUDF1A3fj	10.0.2.15	43562	142.251.36.206	80	HTTP	0	(empty)	text/html	-	0.000000	F	F	348	348	0	0	F	-	-	-	-	-	-	-
+#open	2026-05-10T08:00:00+00:00
+#fields	ts	fuid	tx_hosts	rx_hosts	conn_uids	source	depth	analyzers	mime_type	filename	duration	local_orig	is_orig	seen_bytes	total_bytes	missing_bytes	overflow_bytes	timedout	parent_fuid	md5	sha1	sha256	extracted	extracted_cutoff	extracted_size
+#types	time	string	set[addr]	set[addr]	set[string]	string	count	set[string]	string	string	interval	bool	bool	count	count	count	count	bool	string	string	string	string	string	bool	count
+#close	2026-05-11T08:06:30+00:00

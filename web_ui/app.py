@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import json
+import html
 import os
+import re
 import subprocess
 import sys
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +26,12 @@ from flask import (
     send_from_directory,
     url_for,
 )
+from markupsafe import Markup
+
+try:
+    import markdown as markdown_package
+except ImportError:  # Optional dependency; the safe fallback covers demo reports.
+    markdown_package = None
 
 
 WEB_DIR = Path(__file__).resolve().parent
@@ -43,6 +54,7 @@ ZEEK_DIR = PROJECT_DIR / "zeek_files"
 LOGS_DIR = WEB_DIR / "logs"
 UI_STATE_FILE = WEB_DIR / "ui_state.json"
 DETECTOR_CONFIG = PROJECT_DIR / "detector_config.json"
+SIMULATED_FIREWALL_ACTION_LOG = PROJECT_DIR / "simulated_firewall_actions.jsonl"
 
 CONFIG_FILES = {
     "manager": MANAGER_CONFIG,
@@ -110,6 +122,76 @@ def parse_json(value: Any, default: Any = None) -> Any:
 @app.template_filter("basename")
 def basename_filter(value: Any) -> str:
     return Path(str(value or "").replace("\\", "/")).name
+
+
+def render_markdown_safe(text: str) -> Markup:
+    """Render report Markdown after escaping all embedded/raw HTML."""
+    escaped = html.escape(text or "")
+    if markdown_package is not None:
+        rendered = markdown_package.markdown(
+            escaped,
+            extensions=["fenced_code", "tables", "sane_lists"],
+        )
+        return Markup(rendered)
+
+    # Small dependency-free fallback: headings, lists, paragraphs, bold, and fences.
+    def inline(value: str) -> str:
+        value = re.sub(r"`([^`]+)`", r"<code>\1</code>", value)
+        return re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", value)
+
+    output: List[str] = []
+    paragraph: List[str] = []
+    list_open = False
+    code_open = False
+
+    def flush_paragraph() -> None:
+        if paragraph:
+            output.append(f"<p>{inline(' '.join(paragraph))}</p>")
+            paragraph.clear()
+
+    for line in escaped.splitlines():
+        if line.strip().startswith("```"):
+            flush_paragraph()
+            if list_open:
+                output.append("</ul>")
+                list_open = False
+            output.append("</code></pre>" if code_open else "<pre><code>")
+            code_open = not code_open
+            continue
+        if code_open:
+            output.append(line + "\n")
+            continue
+        heading = re.match(r"^(#{1,6})\s+(.+)$", line)
+        bullet = re.match(r"^\s*[-*+]\s+(.+)$", line)
+        if heading:
+            flush_paragraph()
+            if list_open:
+                output.append("</ul>")
+                list_open = False
+            level = len(heading.group(1))
+            output.append(f"<h{level}>{inline(heading.group(2))}</h{level}>")
+        elif bullet:
+            flush_paragraph()
+            if not list_open:
+                output.append("<ul>")
+                list_open = True
+            output.append(f"<li>{inline(bullet.group(1))}</li>")
+        elif not line.strip():
+            flush_paragraph()
+            if list_open:
+                output.append("</ul>")
+                list_open = False
+        else:
+            if list_open:
+                output.append("</ul>")
+                list_open = False
+            paragraph.append(line.strip())
+    flush_paragraph()
+    if list_open:
+        output.append("</ul>")
+    if code_open:
+        output.append("</code></pre>")
+    return Markup("\n".join(output))
 
 
 def load_json_file(path: Path) -> Dict[str, Any]:
@@ -189,7 +271,11 @@ def build_gui_config(tab: str, existing: Dict[str, Any]) -> Dict[str, Any]:
                      "llm_model": request.form.get("llm_model", "").strip(), "temperature": form_float("temperature", 0.1),
                      "llm_api_key": request.form.get("llm_api_key", "")})
     elif tab == "executor":
-        data.update({"dry_run": form_bool("dry_run"), "enable_opnsense": form_bool("enable_opnsense"),
+        data.update({"dry_run": form_bool("dry_run"),
+                     "enable_simulated_firewall": form_bool("enable_simulated_firewall"),
+                     "simulated_firewall_base_url": request.form.get("simulated_firewall_base_url", "http://127.0.0.1:5055").strip(),
+                     "simulated_firewall_timeout_seconds": max(1, form_int("simulated_firewall_timeout_seconds", 5)),
+                     "enable_opnsense": form_bool("enable_opnsense"),
                      "opnsense_base_url": request.form.get("opnsense_base_url", "").strip(),
                      "opnsense_api_key": request.form.get("opnsense_api_key", ""),
                      "opnsense_api_secret": request.form.get("opnsense_api_secret", ""),
@@ -541,6 +627,46 @@ def read_manager_runs(limit: int = 100) -> List[Dict[str, Any]]:
     return list(reversed(runs[-limit:]))
 
 
+def simulator_request(path: str, method: str = "GET") -> Dict[str, Any]:
+    config = load_json_file(CONFIG_FILES["executor"])
+    base_url = str(config.get("simulated_firewall_base_url") or "http://127.0.0.1:5055").rstrip("/")
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError("The demo firewall UI only connects to a loopback address.")
+    request_object = urllib.request.Request(
+        f"{base_url}{path}", data=b"{}" if method == "POST" else None,
+        headers={"Content-Type": "application/json"}, method=method,
+    )
+    timeout = max(1, int(config.get("simulated_firewall_timeout_seconds", 5)))
+    with urllib.request.urlopen(request_object, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8", errors="replace"))
+
+
+def recent_simulator_actions(limit: int = 10) -> List[Dict[str, Any]]:
+    if not SIMULATED_FIREWALL_ACTION_LOG.exists():
+        return []
+    rows = []
+    for line in SIMULATED_FIREWALL_ACTION_LOG.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            item = json.loads(line)
+            if isinstance(item, dict):
+                rows.append(item)
+        except json.JSONDecodeError:
+            continue
+    return list(reversed(rows[-limit:]))
+
+
+def simulator_reason_label(reason: Any, alert: Dict[str, Any]) -> str:
+    """Return a compact scenario label while retaining the full stored reason."""
+    reason_text = str(reason or "Simulated containment action")
+    evidence_text = f"{reason_text} {json.dumps(alert, ensure_ascii=False)}".lower()
+    if "dns" in evidence_text and any(term in evidence_text for term in ("tunnel", "exfil", "unique domain")):
+        return "DNS tunneling / suspected exfiltration"
+    if any(term in evidence_text for term in ("sqlmap", "nikto", "masscan", "web scanning", "http attack")):
+        return "Automated web scanning / offensive tool signatures"
+    return reason_text if len(reason_text) <= 70 else reason_text[:67].rstrip() + "..."
+
+
 @app.context_processor
 def global_template_values():
     with _jobs_lock:
@@ -626,7 +752,7 @@ def collector_page():
             "offset": offsets.get(log_name, {}),
         })
     checkpoint = query_one("SELECT * FROM collector_checkpoints ORDER BY id DESC LIMIT 1")
-    return render_template("collector.html", title="Collector / Zeek Logs", logs=logs, checkpoint=checkpoint)
+    return render_template("collector.html", title="Collector", logs=logs, checkpoint=checkpoint)
 
 
 @app.route("/windows")
@@ -792,12 +918,68 @@ def response_actions():
     rows = query_all("SELECT * FROM response_actions ORDER BY created_at DESC LIMIT 300")
     for row in rows:
         row["payload"] = parse_json(row["result_json"], {})
-    return render_template("response_actions.html", title="Response Actions", actions=rows)
+    simulator = {"health": "offline", "blocked_hosts": [], "error": None}
+    try:
+        health = simulator_request("/health")
+        blocked = simulator_request("/blocked-hosts")
+        blocked_hosts = blocked.get("blocked_hosts", [])
+        audit_rows = recent_simulator_actions(100)
+        for host in blocked_hosts:
+            alert_row = query_one("SELECT alert_json FROM alerts WHERE alert_id=?", (host.get("alert_id"),))
+            alert = parse_json(alert_row["alert_json"], {}) if alert_row else {}
+            latest_action = next((item for item in audit_rows if item.get("ip") == host.get("ip")), {})
+            host["reason_label"] = simulator_reason_label(host.get("reason"), alert)
+            host["action_result"] = latest_action.get("result", {})
+        simulator.update({"health": health.get("status", "unknown"), "blocked_hosts": blocked_hosts})
+    except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
+        simulator["error"] = str(exc)
+    return render_template(
+        "response_actions.html", title="Response Actions", actions=rows,
+        simulator=simulator, simulator_actions=recent_simulator_actions(),
+    )
+
+
+@app.post("/actions/simulated-firewall/reset")
+def reset_simulated_firewall():
+    try:
+        simulator_request("/reset", method="POST")
+        flash("Demo firewall blocklist reset.", "success")
+    except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
+        flash(f"Could not reset the demo firewall: {exc}", "warning")
+    return redirect(url_for("response_actions"))
 
 
 @app.route("/reports")
 def reports_page():
-    return render_template("reports.html", title="Reports / Notifications", reports=query_all("SELECT * FROM reports ORDER BY created_at DESC"))
+    reports = query_all("SELECT * FROM reports ORDER BY created_at DESC")
+    selected = None
+    selected_kind = request.args.get("kind", "")
+    selected_id = request.args.get("view", type=int)
+    if selected_id is not None and selected_kind in {"report", "notification"}:
+        selected = next((row for row in reports if row["id"] == selected_id), None)
+        if selected is not None:
+            path_value = selected["report_path"] if selected_kind == "report" else selected["notification_path"]
+            filename = basename_filter(path_value)
+            directory = REPORTS_DIR if selected_kind == "report" else NOTIFICATIONS_DIR
+            candidate = (directory / filename).resolve()
+            try:
+                candidate.relative_to(directory.resolve())
+                content = candidate.read_text(encoding="utf-8", errors="replace")
+                selected = {
+                    "id": selected_id,
+                    "kind": selected_kind,
+                    "title": "Incident Report" if selected_kind == "report" else "Notification",
+                    "html": render_markdown_safe(content),
+                }
+            except (OSError, ValueError):
+                flash("The selected report content could not be opened.", "warning")
+                selected = None
+    return render_template(
+        "reports.html",
+        title="Reports / Notifications",
+        reports=reports,
+        selected=selected,
+    )
 
 
 @app.route("/files/<kind>/<filename>")
