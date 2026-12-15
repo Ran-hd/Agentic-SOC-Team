@@ -1,161 +1,163 @@
-# Agentic AI SOC System
+# Cerberus — Agentic AI SOC System
 
-This Final Year Project is a single-node Security Operations Center (SOC) prototype. It processes Zeek network logs, detects suspicious behavior with graph-based analysis, learns normal behavior for each device, enriches alerts with multiple AI agents, executes deterministic response actions, and produces incident reports.
+**Cerberus** is a single-node Security Operations Center (SOC) prototype built as a Cybersecurity Final Year Project. It ingests [Zeek](https://zeek.org/) network logs into a transactional SQLite store, detects anomalous traffic via time-windowed graph analysis, learns clean per-device behavioral baselines, enriches alerts with specialized LLM agents, executes deterministic containment actions (dry-run, local simulated firewall, or OPNsense), and presents the complete evidence chain in a Flask analyst web UI.
 
-The project is not intended to replace a production SIEM or SOAR platform. Its purpose is to demonstrate an agentic SOC workflow in which deterministic collection and detection remain the foundation, while specialized LLM agents add contextual reasoning and help reduce false positives.
+> [!NOTE]
+> Cerberus is an academic prototype designed to demonstrate an explainable, safe agentic SOC workflow—not a drop-in replacement for a production SIEM or SOAR platform. Deterministic collection, detection, and execution form the backbone; LLM agents are strictly limited to contextual reasoning and reporting and never directly modify firewall state.
 
-## High-level architecture
+---
+
+## Table of Contents
+
+- [Architecture & Pipeline Flow](#architecture--pipeline-flow)
+- [Key Components](#key-components)
+- [Repository Structure](#repository-structure)
+- [Prerequisites & Installation](#prerequisites--installation)
+- [Quick Start](#quick-start)
+- [Configuration](#configuration)
+- [SQLite Architecture](#sqlite-architecture)
+- [Live Mode & Catch-Up Semantics](#live-mode--catch-up-semantics)
+- [Validation Dataset & Results](#validation-dataset--results)
+- [Security & Secrets](#security--secrets)
+- [Limitations & Future Work](#limitations--future-work)
+
+---
+
+## Architecture & Pipeline Flow
 
 ```text
-Zeek logs
-  → Collector
-  → SQLite database
-  → Graph Detector
-  → Device Baseline Builder
-  → Baseline LLM Agent
-  → Knowledge LLM Agent
-  → Decision LLM Agent
-  → Response Executor
-  → Report LLM Agent
-  → Markdown report / notification
+Zeek logs (zeek_files/*.log)
+  │
+  ▼
+collector.py               ──▶ SQLite: raw_events, collector_offsets, collector_checkpoints
+  │
+  ▼
+graph_detector.py          ──▶ SQLite: detector_windows, alerts (+ network_graph.png)
+  │
+  ▼
+baseline_builder.py        ──▶ SQLite: device_baselines (clean windows only)
+  │
+  ├──▶ baseline_llm_agent.py   ──▶ SQLite: baseline_findings
+  ├──▶ knowledge_llm_agent.py  ──▶ SQLite: knowledge_findings
+  └──▶ decision_llm_agent.py   ──▶ SQLite: decision_findings (verdict, severity, response)
+         │
+         ▼
+response_executor.py       ──▶ SQLite: response_actions (dry-run / Simulated Firewall / OPNsense)
+         │
+         ▼
+report_llm_agent.py        ──▶ SQLite: reports (+ reports/*.md, notifications/*.txt, SMTP email)
+         │
+         ▼
+web_ui/app.py              ──▶ Flask Analyst Dashboard (http://127.0.0.1:5000)
 ```
 
-### Collector
+All stages are orchestrated end-to-end by `soc_manager.py` and share `soc_events.db` (SQLite in WAL mode) as the single source of truth. Compatibility JSON/JSONL files are still exported for inspection, but pipeline stages read from SQLite.
 
-The collector reads Zeek `conn`, `dns`, `ssl`, `http`, and `files` TSV logs and converts their records into structured events. It stores those events in SQLite `raw_events`. Persistent `collector_offsets` prevent the same log lines from being ingested after a restart, while `collector_checkpoints` tell the detector when the log readers are caught up and the writer queue is flushed.
+---
 
-### Graph Detector
+## Key Components
 
-The detector reads `raw_events` from SQLite and analyzes traffic in non-overlapping five-minute windows. It builds a NetworkX communication graph and extracts graph, DNS, port, protocol, HTTP, traffic-volume, and edge-level features. Threshold-based signals contribute to a priority score.
+| Component | Script | Role |
+| --- | --- | --- |
+| **Database Layer** | `soc_db.py` | Initializes the 12-table SQLite schema (`soc_events.db`) with WAL mode and foreign keys enabled. |
+| **Zeek Collector** | `collector.py` | Spawns concurrent reader threads for `conn.log`, `dns.log`, `ssl.log`, `http.log`, and `files.log` plus a single writer thread. Tracks byte offsets and file generations (`collector_offsets`) to prevent duplicate ingestion across restarts/rotations and writes `collector_checkpoints` so downstream stages know when logs are caught up and flushed. |
+| **Graph Detector** | `graph_detector.py` | Analyzes `raw_events` in finalized 5-minute windows (`300s` non-overlapping by default, configurable via `detector_config.json`). Builds a directed NetworkX communication graph, computes node and edge features (degree, weighted degree, unique ports/domains/user-agents, failed DNS ratio, byte volumes), exempts known infrastructure/local DNS noise, suppresses repeat alerts, and assigns a **priority score** (not final severity). Also renders `network_graph.png`. |
+| **Baseline Builder** | `baseline_builder.py` | Builds per-device behavioral profiles from finalized windows. Excludes any window in which a node alerted so malicious traffic is never learned as normal. Assigns maturity labels: `learning` (<12 clean windows), `usable_limited` (≥12), and `mature` (≥288). |
+| **Baseline LLM Agent** | `baseline_llm_agent.py` | Compares each unprocessed alert against that device's profile in `device_baselines` to determine whether the behavior is unusual for that specific host. |
+| **Knowledge LLM Agent** | `knowledge_llm_agent.py` | Interprets the alert and recent related alert history using general cybersecurity knowledge (attack patterns vs. benign explanations), without relying on device baselines. |
+| **Decision LLM Agent** | `decision_llm_agent.py` | Synthesizes detector evidence, baseline assessment, knowledge assessment, and related alert history (24h correlation window by default) with post-LLM calibration rules to output final `verdict`, `severity`, `confidence`, `notify_analyst`, and recommended `response_actions`. |
+| **Response Executor** | `response_executor.py` | **Deterministic (non-LLM).** Evaluates `decision_findings` and handles `no_action`, `report_only`, `notify_analyst`, `block_ip`, `unblock_ip`, `quarantine_host`, and `block_domain`. Supports `dry_run` mode, the local simulated firewall API, or OPNsense firewall aliases. |
+| **Simulated Firewall API** | `simulated_firewall_api.py` | Local Flask demo service (default port `5055`) exposing `/health`, `/blocked-hosts`, `/block-host`, `/unblock-host`, and `/reset`. Persists state to `simulated_firewall_state.json` and `simulated_firewall_actions.jsonl` without touching OS or real network firewalls. |
+| **Report LLM Agent** | `report_llm_agent.py` | Generates Markdown incident reports (`reports/`), analyst notification texts (`notifications/`), and optional SMTP email notifications when `notification_required` is true. Falls back to deterministic templates if LLM calls fail or `mock` mode is selected. |
+| **Pipeline Manager** | `soc_manager.py` | Coordinates `collector.py` and runs detector, baseline builder, LLM agents, executor, and reporter on a schedule (`live` or `once` mode). Skips AI/response/report stages when there are no new unprocessed alerts and marks alerts `processed_by_manager = 1` only after enabled downstream stages succeed. |
+| **Web UI** | `web_ui/app.py` | Flask analyst workstation (`http://127.0.0.1:5000`) providing operational dashboards, pipeline controls, collector offset monitoring, window/alert inspection, interactive incident detail views, network graph view, device baselines, AI agent outputs, simulated firewall & response actions, rendered Markdown reports, masked configuration editing, logs, statistics charts, and a Demo Mode view. |
+| **Reset Utility** | `reset_cerberus.py` | Clears `soc_events.db*`, JSONL exports, `reports/`, `notifications/`, `network_graph.png`, simulator state, and `web_ui/logs/*.log` while preserving `zeek_files/` and configuration files. |
 
-Finalized windows are stored in `detector_windows`, and detector alerts are stored in `alerts`. The detector does not call an LLM and its priority score is not the final incident severity.
+---
 
-### Device Baseline Builder
+## Repository Structure
 
-The baseline builder reads finalized detector windows and raw events from SQLite. When a node alerts in a window, events involving that node in that window are excluded so suspicious activity is not learned as normal behavior. Per-device profiles are stored in `device_baselines`.
+```text
+Agentic-SOC-Team/
+├── soc_db.py                      # SQLite schema & connection helpers
+├── collector.py                   # Multi-threaded Zeek log collector
+├── graph_detector.py              # Windowed NetworkX graph anomaly detector
+├── baseline_builder.py            # Clean-window per-device baseline builder
+├── baseline_llm_agent.py          # Device baseline reasoning agent
+├── knowledge_llm_agent.py         # Cyber knowledge reasoning agent
+├── decision_llm_agent.py          # Final verdict & response decision agent
+├── response_executor.py           # Deterministic containment executor
+├── simulated_firewall_api.py      # Safe local demo firewall API (port 5055)
+├── report_llm_agent.py            # Markdown report, notification & email generator
+├── soc_manager.py                 # End-to-end pipeline orchestrator
+├── reset_cerberus.py              # Runtime data & log cleanup helper
+├── detector_config.json           # Detector window, scoring & network allowlist config
+├── manager_config.example.json    # Template for manager_config.json
+├── llm_config.example.json        # Template for llm_config.json
+├── executor_config.example.json   # Template for executor_config.json
+├── report_llm_config.example.json # Template for report_llm_config.json
+├── zeek_files/                    # Active Zeek TSV logs (conn, dns, http, ssl, files)
+├── web_ui/                        # Flask analyst dashboard, templates, static assets
+│   ├── app.py
+│   ├── templates/
+│   └── static/
+└── Cerberus_Report.pdf            # Project technical report
+```
 
-### Baseline LLM Agent
+---
 
-The Baseline Agent compares a detector alert with the affected device's normal profile. It assesses whether the behavior is unusual for that specific device and stores its result in `baseline_findings`.
+## Prerequisites & Installation
 
-### Knowledge LLM Agent
+- **Python 3.9+** (standard library covers `sqlite3`, `urllib`, `smtplib`, `threading`, `ipaddress`, etc.)
+- **Third-party Python packages:**
+  - `networkx` and `matplotlib` — required by `graph_detector.py`
+  - `flask` — required by `web_ui/app.py` and `simulated_firewall_api.py`
+  - `markdown` *(optional)* — used by `web_ui/app.py` for rich HTML rendering of incident reports (falls back to a built-in renderer if not installed)
 
-The Knowledge Agent analyzes the detector alert and related alert history using general cybersecurity knowledge. It does not use device baselines. Its result is stored in `knowledge_findings`.
+Install dependencies:
 
-### Decision LLM Agent
+```bash
+pip install flask networkx matplotlib markdown
+```
 
-The Decision Agent combines the detector alert, baseline assessment, knowledge assessment, and related history. It produces the final verdict, severity, confidence, and recommended response actions, then stores the result in `decision_findings`.
+---
 
-### Response Executor
+## Quick Start
 
-The executor is deterministic and is not LLM-based. It reads `decision_findings` and executes or simulates supported actions such as `report_only`, `notify_analyst`, `block_ip`, `unblock_ip`, `quarantine_host`, and `block_domain`. Results are stored in `response_actions`. Dry-run mode should be used until real integrations have been tested carefully.
-
-### Report LLM Agent
-
-The Report Agent reads the complete incident context from SQLite. It creates Markdown incident reports in `reports/`, notification text files in `notifications/`, and stores report paths and metadata in `reports`.
-
-### Manager
-
-The manager orchestrates the complete pipeline. It can start the collector as a background process and runs the detector, baseline builder, LLM agents, response executor, and report writer in order. It skips AI stages when there are no new unprocessed alerts and marks alerts as processed only after enabled downstream stages complete successfully. Manager metadata is stored in SQLite, with JSONL run summaries retained for readability.
-
-## SQLite architecture
-
-`soc_events.db` is the source of truth for the SOC pipeline. JSON and JSONL outputs remain compatibility exports for inspection, but pipeline stages no longer depend on them as their primary data store.
-
-| Table | Purpose |
-| --- | --- |
-| `raw_events` | Parsed Zeek events, including indexed timestamps and endpoint fields. |
-| `collector_offsets` | Saved byte offset and generation for each Zeek log, preventing duplicate ingestion after restart. |
-| `collector_checkpoints` | Collector status snapshots showing whether files are caught up and the writer queue is flushed. |
-| `detector_windows` | Finalized five-minute detector analysis windows and their summaries. |
-| `alerts` | Detector alerts, including `processed_by_manager` so completed alerts are not reprocessed. |
-| `device_baselines` | Normal behavior profile for each observed device or IP. |
-| `baseline_findings` | Baseline LLM output for each alert. |
-| `knowledge_findings` | Knowledge LLM output for each alert. |
-| `decision_findings` | Final verdict, severity, confidence, and decision data for each alert. |
-| `response_actions` | Deterministic executor results. |
-| `reports` | Report path, notification path, and report metadata. |
-| `manager_state` | Manager run and iteration metadata. |
-
-## Why SQLite?
-
-SQLite fits this single-node prototype because it:
-
-- requires no separate database server;
-- provides ACID transactions and duplicate-protection constraints;
-- supports indexed event-time and window queries;
-- uses WAL mode so readers can operate safely while the collector writes;
-- is more reliable than passing JSONL files between every pipeline stage;
-- keeps deployment straightforward for an FYP demonstration.
-
-The storage layer can later be migrated to PostgreSQL, TimescaleDB, OpenSearch, or another production backend.
-
-## Live mode with startup catch-up
-
-The system does not need a separate replay mode. The `collector_read_existing_logs` manager setting controls only what happens when no saved SQLite offset exists.
-
-### `collector_read_existing_logs: true`
-
-- The collector starts at the beginning of existing Zeek logs.
-- Previous log data is processed as startup catch-up.
-- After catching up, the collector continues tailing new log lines live.
-
-### `collector_read_existing_logs: false`
-
-- The collector starts at the end of each existing Zeek log.
-- Existing log contents are ignored.
-- Only lines appended after startup are processed.
-
-Saved SQLite offsets always take precedence. If offsets exist, the collector resumes from the last committed byte positions regardless of this setting.
-
-`collector_warmup_seconds` is only a short delay before the first analysis cycle; it is not the correctness mechanism. Correctness comes from `collector_offsets`, flushed `collector_checkpoints`, finalized detector windows, SQLite transactions, and uniqueness constraints.
-
-## Manager configuration
-
-Copy `manager_config.example.json` to the local-only `manager_config.json`, then adjust these options:
-
-| Key | Meaning |
-| --- | --- |
-| `mode` | `live` repeats the pipeline; `once` runs one iteration. |
-| `analysis_interval_seconds` | How often the manager wakes in live mode. This is not the detector window size. |
-| `run_first_analysis_immediately` | Run analysis immediately after startup and collector warmup. |
-| `max_live_iterations` | Maximum live iterations; `0` means run forever. |
-| `run_collector` | Start `collector.py` as a background child process. |
-| `collector_read_existing_logs` | `true` enables startup catch-up; `false` starts from now when no offsets exist. |
-| `collector_warmup_seconds` | Small startup delay before the first analysis cycle. |
-| `stop_collector_when_manager_stops` | Stop the collector process started by the manager on exit; when `false`, it is left running if possible. |
-| `run_detector` | Enable or disable graph detection. |
-| `update_baseline` | Enable or disable baseline rebuilding. |
-| `run_baseline_llm` | Enable or disable the Baseline LLM Agent. |
-| `run_knowledge_llm` | Enable or disable the Knowledge LLM Agent. |
-| `run_decision_llm` | Enable or disable the Decision LLM Agent. |
-| `run_response_executor` | Enable or disable deterministic response execution. |
-| `run_report_llm` | Enable or disable report generation. |
-| `skip_ai_when_no_new_alerts` | Avoid unnecessary LLM, executor, and report stages when there are no new alerts. |
-| `stop_on_step_error` | Stop the manager when an enabled stage fails. |
-| `show_step_output` | Display child-process output in the terminal. |
-| `python_executable` | Optional custom Python executable path; an empty value uses the current interpreter. |
-
-## How to run
-
-Place Zeek logs under `zeek_files/`, using the expected filenames (`conn.log`, `dns.log`, `ssl.log`, `http.log`, and `files.log`).
-
-Initialize the database:
+### 1. Initialize the SQLite database
 
 ```bash
 python soc_db.py
 ```
 
-Run the full manager:
+### 2. Configure local settings (optional for mock/dry-run demo)
+
+Out of the box, missing local config files fall back to safe defaults (`mock` rule-based LLM mode and `dry_run: true`). To use a real LLM provider, OPNsense, email alerts, or custom manager timings, either:
+
+- Copy the `*.example.json` files to their local untracked names (`manager_config.json`, `llm_config.json`, `executor_config.json`, `report_llm_config.json`) and edit them, **or**
+- Start the Web UI and configure everything through the **Configuration** page (secrets are masked automatically in the UI).
+
+### 3. Run via the Web UI (recommended for demos)
+
+```bash
+cd web_ui
+python app.py
+```
+
+Open `http://127.0.0.1:5000` in your browser, go to **Pipeline Control**, and start **Live Manager** or **Run Analysis Cycle**.
+
+### 4. Or run via the CLI
+
+Run the orchestrated pipeline:
 
 ```bash
 python soc_manager.py
 ```
 
-Run individual stages manually when debugging:
+Or run individual stages manually for debugging:
 
 ```bash
-python collector.py
+python collector.py        # Continuous; stop with Ctrl+C
 python graph_detector.py
 python baseline_builder.py
 python baseline_llm_agent.py
@@ -165,116 +167,125 @@ python response_executor.py
 python report_llm_agent.py
 ```
 
-The collector runs continuously; stop it with Ctrl+C when running it manually.
+### 5. Simulated Firewall Demo (safe containment)
 
-## Testing evidence
+To see real containment calls without touching your OS or network firewall:
 
-The completed pipeline was tested with the current Zeek dataset and produced:
-
-| SQLite record type | Verified count |
-| --- | ---: |
-| `raw_events` | 28,495 |
-| `detector_windows` | 1,056 |
-| `alerts` | 1 |
-| `device_baselines` | 168 |
-| `baseline_findings` | 1 |
-| `knowledge_findings` | 1 |
-| `decision_findings` | 1 |
-| `response_actions` | 1 |
-| `reports` | 1 |
-
-After rerunning the manager, `raw_events` remained at 28,495, alerts remained at one, and all findings, actions, and reports remained at one. The alert had `processed_by_manager = 1`. This demonstrates restart-safe ingestion, finalized-window tracking, and duplicate prevention throughout the pipeline. Additional `collector_checkpoints` are expected because they are runtime status records.
-
-## Current detected alert example
-
-- **Alert ID:** `alert:1778425500-1778425800:10.0.2.15`
-- **Node:** `10.0.2.15`
-- **Detector priority:** `4`
-- **Main triggers:** high weighted out-degree and high DNS query volume
-- **Final verdict:** `likely_benign`
-- **Severity:** `low`
-- **Confidence:** `high`
-
-This example demonstrates the value of the multi-agent design. The deterministic detector flags behavior that crosses its suspicious-activity thresholds. The Baseline Agent checks whether it is unusual for that device, the Knowledge Agent provides broader cybersecurity context, and the Decision Agent combines both assessments to reduce false positives.
-
-## Security and secrets
-
-- `llm_config.json` is local-only and must not be committed.
-- Use `llm_config.example.json` as the configuration template.
-- API keys and credentials must never be hard-coded or committed.
-- Executor, report, and manager configs may contain sensitive local settings and should remain untracked.
-- Generated databases, logs, reports, and notifications should not be committed.
-- Use environment variables or ignored local configuration files for secrets.
-
-## Generated files
-
-These runtime outputs should normally remain ignored by Git:
-
-```text
-soc_events.db
-soc_events.db-wal
-soc_events.db-shm
-zeek_events.jsonl
-graph_findings.jsonl
-alert_history.jsonl
-device_baselines.json
-baseline_llm_findings.jsonl
-knowledge_llm_findings.jsonl
-decision_llm_findings.jsonl
-response_actions.jsonl
-report_llm_findings.jsonl
-manager_runs.jsonl
-manager_state.json
-reports/
-notifications/
-```
-
-Legacy collector/detector state exports are also ignored because SQLite now owns their state.
-
-## Limitations and future work
-
-- This is a single-node prototype.
-- SQLite is suitable for this scope but can be replaced by a production storage backend later.
-- Detector thresholds are manually tuned and require evaluation on more environments.
-- The response executor should remain in dry-run mode until every real integration is tested carefully.
-- A user interface and analyst dashboard are future work.
-- More attack datasets and live-network testing are needed.
-- Production deployment would require authentication, authorization, access control, audit logging, stronger secrets management, operational monitoring, backups, and recovery procedures.
-
-## Demo flow
-
-1. Start the manager.
-2. The collector ingests Zeek logs into SQLite.
-3. The detector finalizes five-minute windows.
-4. The detector creates one alert.
-5. The baseline builder updates device profiles while excluding the alerted behavior.
-6. The Baseline LLM checks whether the alert is abnormal for the device.
-7. The Knowledge LLM provides a general cybersecurity interpretation.
-8. The Decision LLM produces the final verdict, severity, and confidence.
-9. The executor records a `report_only` action in dry-run mode.
-10. The Report Agent creates a Markdown report and notification.
-11. Rerun the manager to demonstrate that no events, alerts, findings, actions, or reports are duplicated.
-## Web UI
-
-The first local web interface provides SQLite-backed dashboards, incident drill-down, safe predefined pipeline controls, masked configuration editing, statistics, reports, and a presentation-oriented demo view.
-
-```bash
-cd web_ui
-python app.py
-```
-
-Then open `http://127.0.0.1:5000`. Install Flask first with `pip install flask` if it is not already available. The UI reads the existing `soc_events.db` and does not change backend detection, baseline, agent, response, or reporting logic.
-
-## Simulated firewall demo
-
-1. Start the local demo firewall:
+1. Start the local simulator in a separate terminal:
 
    ```bash
    python simulated_firewall_api.py
    ```
 
-2. In `executor_config.json`, set `dry_run` to `false`, `enable_simulated_firewall` to `true`, and `simulated_firewall_base_url` to `http://127.0.0.1:5055`.
-3. Run the response executor or a manager analysis cycle.
-4. Open **Response Actions** in the Cerberus UI to view blocked hosts and simulator activity.
+2. In `executor_config.json` (or Web UI **Configuration → Executor**), set:
+   - `"dry_run": false`
+   - `"enable_simulated_firewall": true`
+   - `"simulated_firewall_base_url": "http://127.0.0.1:5055"`
+3. Run an analysis cycle or `python response_executor.py`.
+4. View blocked hosts and audit logs on the **Response Actions** page in the Web UI.
 
-The simulator only updates `simulated_firewall_state.json` and `simulated_firewall_actions.jsonl`. It never touches the real system firewall.
+### 6. Resetting between test runs
+
+```bash
+python reset_cerberus.py
+python soc_db.py
+```
+
+---
+
+## Configuration
+
+Settings follow this precedence: **Environment variables → Local JSON config file → Script defaults**.
+
+### Config files
+
+| Local file (untracked) | Template | Purpose |
+| --- | --- | --- |
+| `manager_config.json` | `manager_config.example.json` | `mode` (`live`/`once`), `analysis_interval_seconds`, `max_live_iterations`, `collector_read_existing_logs`, `collector_warmup_seconds`, per-stage toggles, `skip_ai_when_no_new_alerts`, `stop_on_step_error`, `python_executable`. |
+| `detector_config.json` | *(tracked)* | `window_size_seconds` (`300`), `window_mode` (`non_overlapping`), `window_step_seconds` (`300`), `alert_history_hours` (`24`), `min_priority_score_to_alert` (`3`), `suppress_repeat_seconds` (`3600`), `local_dns_resolvers`, `infrastructure_nodes`. |
+| `llm_config.json` | `llm_config.example.json` | `llm_provider` (`mock`, `openai_compatible`, `ollama`), `llm_base_url`, `llm_api_key`, `llm_model`, `temperature`. |
+| `executor_config.json` | `executor_config.example.json` | `dry_run`, `enable_simulated_firewall`, `simulated_firewall_base_url`, `target_firewall` (`opnsense`), `opnsense_base_url`, `opnsense_api_key`, `opnsense_api_secret`, `opnsense_verify_ssl`, alias names. |
+| `report_llm_config.json` | `report_llm_config.example.json` | `reports_dir`, `notifications_dir`, `force_regenerate_reports`, `send_email`, `email_subject_prefix`, `analyst_email`, `from_email`, `smtp_host`, `smtp_port`, `smtp_username`, `smtp_password`, `smtp_use_tls`. |
+
+### Key environment variable overrides
+
+- **LLM agents:** `LLM_PROVIDER` (`mock` \| `openai_compatible` \| `ollama`), `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_TEMPERATURE`, `LLM_TIMEOUT_SECONDS`, `FALLBACK_TO_MOCK_ON_ERROR`
+- **Collector:** `COLLECTOR_READ_EXISTING_LOGS` (`true` \| `false`)
+- **Executor & Simulator:** `EXECUTOR_DRY_RUN`, `ENABLE_SIMULATED_FIREWALL`, `SIMULATED_FIREWALL_BASE_URL`, `SIMULATED_FIREWALL_PORT` (default `5055`), `OPNSENSE_BASE_URL`, `OPNSENSE_API_KEY`, `OPNSENSE_API_SECRET`, `OPNSENSE_VERIFY_SSL`
+- **Reporting & Web UI:** `SEND_EMAIL`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS`, `ANALYST_EMAIL`, `FROM_EMAIL`, `SOC_UI_SECRET_KEY`
+
+---
+
+## SQLite Architecture
+
+`soc_events.db` uses SQLite WAL mode (`PRAGMA journal_mode=WAL`) so the Web UI and pipeline stages can read safely while `collector.py` writes.
+
+| Table | Purpose |
+| --- | --- |
+| `raw_events` | Parsed Zeek events with indexed timestamps, IPs, ports, protocols, and `UNIQUE(log_name, log_generation, file_offset)`. |
+| `collector_offsets` | Last committed byte offset, file size, generation, and caught-up status per Zeek log. |
+| `collector_checkpoints` | Periodic snapshots recording `all_logs_caught_up` and `writer_queue_empty` for safe window finalization. |
+| `detector_windows` | Finalized 5-minute analysis windows and window-level graph summaries. |
+| `alerts` | Detector alerts, priority scores, repeat flags, and `processed_by_manager` state. |
+| `device_baselines` | Clean-window behavioral profile and maturity status per IP/node. |
+| `baseline_findings` | Baseline LLM Agent output per alert. |
+| `knowledge_findings` | Knowledge LLM Agent output per alert. |
+| `decision_findings` | Decision LLM Agent verdict, severity, confidence, and recommended actions. |
+| `response_actions` | Deterministic executor results, dry-run flags, target system, and rollback metadata. |
+| `reports` | File paths and metadata for generated Markdown reports and notifications. |
+| `manager_state` | Persistent manager run ID, iteration count, and timestamps. |
+
+---
+
+## Live Mode & Catch-Up Semantics
+
+Cerberus does not require a separate offline/replay mode. `collector_read_existing_logs` only governs behavior when **no saved SQLite offset exists** for a log file:
+
+- **`true`:** Starts at byte `0` to ingest existing Zeek logs as startup catch-up, then continues tailing new lines live.
+- **`false`:** Starts at the current end of each log file and processes only newly appended lines.
+
+Saved SQLite offsets in `collector_offsets` always take precedence over `collector_read_existing_logs`. `collector_warmup_seconds` is only a startup breathing delay before the first manager cycle; correctness is enforced by `collector_checkpoints` (`all_logs_caught_up = 1` and `writer_queue_empty = 1`) before `graph_detector.py` finalizes any time window.
+
+---
+
+## Validation Dataset & Results
+
+The repository's active `zeek_files/` dataset contains a controlled 7-scenario Zeek validation set (`conn.log`, `dns.log`, `http.log`, `ssl.log`, `files.log`) evaluated in `Cerberus_Report.pdf`:
+
+| Metric / Table | Verified Count |
+| --- | ---: |
+| `raw_events` | 15,622 |
+| `detector_windows` (finalized) | 288 |
+| `alerts` | 9 |
+| `device_baselines` | 14 |
+| `baseline_findings` / `knowledge_findings` / `decision_findings` | 9 each |
+| `response_actions` | 14 |
+| `reports` | 9 |
+
+**Highlighted scenario outcomes (demonstrating context-aware false-positive reduction):**
+- **DNS tunneling / suspected exfiltration (`10.0.2.45`):** `likely_malicious` / `high` severity / `high` confidence → `quarantine_host` executed via simulated firewall.
+- **Automated web scanning source (`10.0.2.88`):** `likely_malicious` / `high` / `high` → `quarantine_host` executed via simulated firewall.
+- **Scanned victim host (`10.0.2.50`):** `suspicious` / `medium` / `high` → `report_only` (avoids quarantining the target).
+- **Large outbound transfer (`10.0.2.77`):** `suspicious` / `medium` / `medium` → `report_only` / analyst notification (no blind auto-containment).
+- **Benign VS Code / Microsoft telemetry (`10.0.2.15`) & Ubuntu updates (`10.0.2.20`):** Flagged statistically by the detector, then downgraded by the LLM agents to `likely_benign` / `low` severity / `high` confidence with no containment.
+
+Re-running `soc_manager.py` on the same dataset produces zero duplicate events, alerts, findings, actions, or reports (`processed_by_manager = 1`).
+
+---
+
+## Security & Secrets
+
+- **Never commit local secrets:** `llm_config.json`, `executor_config.json`, `report_llm_config.json`, `manager_config.json`, and `.env` are gitignored—use the `*.example.json` templates or environment variables instead.
+- **Safe execution defaults:** Keep `dry_run: true` (or `enable_simulated_firewall: true` with OPNsense disabled) until real firewall aliases and rules have been thoroughly tested.
+- **Web UI session key:** Set `SOC_UI_SECRET_KEY` in the environment rather than relying on the local development fallback if running beyond localhost. Note that the Flask UI has no built-in authentication/RBAC and binds to `127.0.0.1:5000`.
+- **Runtime files:** `soc_events.db*`, `*.jsonl`, `device_baselines.json`, `reports/`, `notifications/`, and `web_ui/logs/` should remain untracked.
+
+---
+
+## Limitations & Future Work
+
+- Single-node prototype architecture; SQLite would need migration (e.g., PostgreSQL / TimescaleDB / OpenSearch) for distributed multi-node scale.
+- Detector thresholds in `graph_detector.py` are manually calibrated and should be tuned/evaluated on broader real-world traffic.
+- Real firewall integration currently targets OPNsense aliases only (additional firewall/EDR adapters and multi-step approval playbooks are future work).
+- Network-only telemetry (no host/endpoint process or command-line context).
+- The Flask Web UI lacks multi-user authentication, RBAC, and audit trails required for production deployment.
